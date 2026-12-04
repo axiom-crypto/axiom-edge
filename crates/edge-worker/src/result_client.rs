@@ -78,8 +78,28 @@ impl ResultClient {
     }
 
     /// Submit a proof error to the manager.
+    ///
+    /// A CUDA error exits the process once it is reported. Sticky errors
+    /// (illegal address, launch failure, ...) fail every later CUDA call, and a
+    /// failed `cudaMallocAsync` means the VPMM pool, which never returns pages,
+    /// holds the device. Only a new process recovers from either.
     #[instrument(skip(self), fields(proof_uuid = %proof_uuid))]
     pub async fn submit_error(&self, proof_uuid: &str, error_msg: &str) -> Result<()> {
+        let submitted = self.post_error(proof_uuid, error_msg).await;
+        if is_cuda_error(error_msg) {
+            if let Err(e) = &submitted {
+                error!("Failed to submit error: {}", e);
+            }
+            error!(
+                "Exiting after a CUDA error in proof {}: this process can no longer use the GPU",
+                proof_uuid
+            );
+            std::process::exit(1);
+        }
+        submitted
+    }
+
+    async fn post_error(&self, proof_uuid: &str, error_msg: &str) -> Result<()> {
         let url = format!("{}/proof_result", self.manager_url);
 
         let error_result = ProofResult::Error(protocol::ErrorResult {
@@ -210,6 +230,15 @@ impl ResultClient {
     }
 }
 
+/// Whether a prover error came from a CUDA call. `CudaError` names its code
+/// (`cudaErrorIllegalAddress`, ...) in both `Display` and `Debug`, so this
+/// matches returned errors and caught panics alike. The VPMM pool's own
+/// `OutOfMemory` carries no code: it leaves the pool consistent and fails
+/// only the proof.
+fn is_cuda_error(error_msg: &str) -> bool {
+    error_msg.contains("cudaError")
+}
+
 /// Background task to periodically register with the manager.
 #[allow(clippy::too_many_arguments)]
 pub async fn registration_task(
@@ -266,5 +295,22 @@ mod tests {
     fn test_result_client_strips_trailing_slash() {
         let client = ResultClient::new("http://localhost:3000/", 0).unwrap();
         assert_eq!(client.manager_url, "http://localhost:3000");
+    }
+
+    #[test]
+    fn test_is_cuda_error() {
+        assert!(is_cuda_error(
+            "Consumer STARK prove failed for segment 3: stream_synchronize: \
+             an illegal memory access was encountered (cudaErrorIllegalAddress)"
+        ));
+        assert!(is_cuda_error(
+            "Prover panicked: GPU allocation failed: Cuda(CudaError { code: 2, \
+             name: \"cudaErrorMemoryAllocation\", message: \"out of memory\" })"
+        ));
+        assert!(!is_cuda_error(
+            "Prover panicked: GPU allocation failed: \
+             OutOfMemory { requested: 1073741824, available: 0 }"
+        ));
+        assert!(!is_cuda_error("Leaf prove failed: verification failed"));
     }
 }
