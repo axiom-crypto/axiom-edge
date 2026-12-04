@@ -89,12 +89,10 @@ mod real_artifacts {
     /// Holds only the serialized `SdkCachedProvingKey` produced by
     /// `keygen --with-deferral`. The full `Sdk` cannot live in the shared
     /// `ArtifactStore` — its `Transpiler<F>` carries `Rc<dyn ...>` which is
-    /// `!Send + !Sync` — so each consumer thread reconstructs its own SDK via
-    /// [`Sdk::from_deferral_cached_proving_key`] when it needs one. The
-    /// reconstruction round-trip is verified once at load time (see
-    /// `try_load_deferral`) so a broken artifact surfaces at boot rather than
-    /// at first-prove. The per-worker reconstruction happens at the tail
-    /// flow's entry point (`run_deferral_tail_merge`).
+    /// `!Send + !Sync` — so the tail merge's provers are built from it once,
+    /// on their own thread (`crate::deferral_provers`). The reconstruction
+    /// round-trip is verified once at load time (see `try_load_deferral`) so a
+    /// broken artifact surfaces at boot rather than at first-prove.
     pub struct DeferralArtifacts {
         pub cached_pk: Arc<SdkCachedProvingKey<SdkVmConfig>>,
         /// `def_hook_cached_commit` extracted at boot reconstruction. The
@@ -289,7 +287,7 @@ mod real_artifacts {
             // Smoke-test reconstruction once at load time so a broken cached_pk
             // surfaces at boot, not at first-prove. The reconstructed SDK is
             // dropped — it can't be cached in `ArtifactStore` (its transpiler
-            // is `!Send`), so per-worker-thread reconstruction happens later.
+            // is `!Send`).
             info!("Verifying deferral SDK reconstruction round-trip");
             let rebuilt =
                 Sdk::from_deferral_cached_proving_key(cached_pk.clone()).map_err(|e| {
