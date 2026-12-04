@@ -1715,12 +1715,10 @@ async fn drive_stark_deferral_merge_and_post(
 ///
 /// The deferral SDK is reconstructed thread-locally per call via
 /// `Sdk::from_deferral_cached_proving_key` (the SDK is `!Send + !Sync`,
-/// so it can't be cached on the shared artifact store). The
-/// SDK is then used through `Sdk::prover(exe)` to obtain a `StarkProver`
-/// whose public `agg_prover` + `def_prover` we drive directly — we
-/// deliberately bypass `StarkProver::prove` because we already have the
-/// VM-tree's final internal proof in hand and only need the deferral
-/// merge stages.
+/// so it can't be cached on the shared artifact store). Only its aggregation
+/// and deferral-aggregation provers are driven, not `StarkProver::prove`:
+/// the VM-tree's final internal proof is already in hand and only the
+/// deferral merge stages remain.
 ///
 /// Inputs the manager owns:
 /// - the per-circuit `DeferralInput` bytes — pushed just-in-time to this
@@ -1830,10 +1828,7 @@ fn run_deferral_tail_merge(
         ),
     }
 
-    // Look up the exe — needed for `Sdk::prover(exe)` even though we
-    // bypass `StarkProver::prove`. The SDK API path requires building an
-    // AppProver internally (~1 s of GPU init per tail merge; a future
-    // optimization is direct AggProver construction).
+    // The exe only seeds the initial memory tree below.
     let exe = artifact_store
         .vmexe(&context.program)
         .ok_or_else(|| eyre::eyre!("vmexe for {} not loaded on this worker", context.program))?;
@@ -1846,17 +1841,9 @@ fn run_deferral_tail_merge(
     let sdk = Sdk::from_deferral_cached_proving_key((*deferral_artifacts.cached_pk).clone())
         .map_err(|e| eyre::eyre!("Sdk::from_deferral_cached_proving_key failed: {}", e))?;
 
-    // `sdk.prover(exe)` constructs a `StarkProver { app_prover, agg_prover,
-    // deferral_setup }`. We only use `agg_prover` + the deferral prover; the
-    // AppProver inside is unused (sunk cost). (rc.3: the deferral prover moved
-    // from a `def_prover: Option<..>` field to `deferral_setup.prover()`.)
-    let stark_prover = sdk
-        .prover((*exe).clone())
-        .map_err(|e| eyre::eyre!("Sdk::prover failed: {}", e))?;
-    let agg_prover = &stark_prover.agg_prover;
-    let def_prover = stark_prover
-        .deferral_setup
-        .prover()
+    let agg_prover = sdk.agg_prover();
+    let def_prover = sdk
+        .deferral_agg_prover()
         .ok_or_else(|| eyre::eyre!("Reconstructed deferral SDK has no deferral prover"))?;
 
     // Reconstruct the VM-tree's final stark proof from the worker's
