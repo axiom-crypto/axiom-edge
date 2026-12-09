@@ -1509,7 +1509,7 @@ async fn drive_evm_prep_and_post(
         return;
     };
 
-    let merge_start = std::time::Instant::now();
+    let merge_start = deferral_tail.is_some().then(std::time::Instant::now);
     // Compute the finished (post-merge) proof bytes + serialized merkle bytes.
     // Real deferral proof: run the merge and re-encode. Everything else (a
     // no-deferral proof, or mock mode) ships the raw internal bytes and carries
@@ -1572,7 +1572,9 @@ async fn drive_evm_prep_and_post(
 
     match prepped {
         Ok((finished_proof_bytes, merkle_bytes)) => {
-            final_internal.state.prove_time_ms += merge_start.elapsed().as_millis() as u64;
+            if let Some(merge_start) = merge_start {
+                final_internal.state.prove_time_ms += merge_start.elapsed().as_millis() as u64;
+            }
             final_internal.state.proof = Some(finished_proof_bytes);
             final_internal.state.deferral_merkle_proofs_bytes = merkle_bytes;
             final_internal.state.ready_for_evm = true;
