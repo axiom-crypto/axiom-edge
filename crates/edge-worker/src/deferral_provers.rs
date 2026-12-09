@@ -13,7 +13,7 @@ use sdk_v2::Sdk;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
-use tracing::info;
+use tracing::{error, info};
 
 pub struct DeferralProvers {
     pub agg_prover: Arc<AggProver>,
@@ -53,8 +53,9 @@ pub fn run<R: Send + 'static>(
             }
             f(provers.as_ref().expect("built above"))
         }));
-        if result.is_err() {
-            *provers = None;
+        // The job's panic is the one reported, even if dropping the provers panics too.
+        if result.is_err() && catch_unwind(AssertUnwindSafe(|| drop(provers.take()))).is_err() {
+            error!("dropping the deferral provers after a panic also panicked");
         }
         let _ = result_sender.send(result);
     });
