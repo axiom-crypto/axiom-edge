@@ -77,11 +77,10 @@ impl ResultClient {
         Ok(())
     }
 
-    /// Submit a proof error to the manager.
+    /// Report the failure before restarting a worker whose CUDA context or
+    /// memory pool may be unusable. A failed report must not prevent the restart.
     #[instrument(skip(self), fields(proof_uuid = %proof_uuid))]
     pub async fn submit_error(&self, proof_uuid: &str, error_msg: &str) -> Result<()> {
-        let url = format!("{}/proof_result", self.manager_url);
-
         let error_result = ProofResult::Error(protocol::ErrorResult {
             // Error path doesn't have a real ProgramRef to hand in; use a
             // placeholder. The result_handler in the manager only reads the
@@ -95,38 +94,16 @@ impl ResultClient {
             error: error_msg.to_string(),
         });
 
-        let payload = ResultPayload {
-            worker_id: self.worker_id,
-            proof_uuid: proof_uuid.to_string(),
-            result: MessageEnvelope::with_metadata(error_result),
-        };
-
-        warn!("Submitting error for proof {}: {}", proof_uuid, error_msg);
-
-        // Serialize with bincode as per API spec
-        let body = bincode::serialize(&payload)?;
-
-        let response = self
-            .client
-            .post(&url)
-            .header("Content-Type", "application/octet-stream")
-            .body(body)
-            .send()
-            .await?;
-
-        if response.status().is_success() {
-            info!("Successfully submitted error for proof {}", proof_uuid);
-            Ok(())
-        } else {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            error!("Failed to submit error: status={}, body={}", status, body);
-            Err(eyre::eyre!(
-                "Failed to submit error: status={}, body={}",
-                status,
-                body
-            ))
+        warn!("Submitting error for proof {proof_uuid}: {error_msg}");
+        let submitted = self.submit_single_result(proof_uuid, error_result).await;
+        if is_cuda_error(error_msg) {
+            if let Err(e) = submitted {
+                error!("Failed to report CUDA error for proof {proof_uuid}: {e}");
+            }
+            error!("Exiting after a CUDA error in proof {proof_uuid}");
+            std::process::exit(1);
         }
+        submitted
     }
 
     /// Register this worker with the manager.
@@ -210,6 +187,20 @@ impl ResultClient {
     }
 }
 
+/// Whether a prover error came from a CUDA call. `CudaError` names its code
+/// (`cudaErrorIllegalAddress`, ...) in both `Display` and `Debug`, so this
+/// matches returned errors and caught panics alike. The VPMM pool's own
+/// `OutOfMemory` carries no code: it leaves the pool consistent and fails
+/// only the proof.
+fn is_cuda_error(error_msg: &str) -> bool {
+    error_msg
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|word| {
+            word.strip_prefix("cudaError")
+                .is_some_and(|code| code.starts_with(|c: char| c.is_ascii_uppercase()))
+        })
+}
+
 /// Background task to periodically register with the manager.
 #[allow(clippy::too_many_arguments)]
 pub async fn registration_task(
@@ -266,5 +257,23 @@ mod tests {
     fn test_result_client_strips_trailing_slash() {
         let client = ResultClient::new("http://localhost:3000/", 0).unwrap();
         assert_eq!(client.manager_url, "http://localhost:3000");
+    }
+
+    #[test]
+    fn test_is_cuda_error() {
+        assert!(is_cuda_error(
+            "Consumer STARK prove failed for segment 3: stream_synchronize: \
+             an illegal memory access was encountered (cudaErrorIllegalAddress)"
+        ));
+        assert!(is_cuda_error(
+            "Prover panicked: GPU allocation failed: Cuda(CudaError { code: 2, \
+             name: \"cudaErrorMemoryAllocation\", message: \"out of memory\" })"
+        ));
+        assert!(!is_cuda_error(
+            "Prover panicked: GPU allocation failed: \
+             OutOfMemory { requested: 1073741824, available: 0 }"
+        ));
+        assert!(!is_cuda_error("Leaf prove failed: verification failed"));
+        assert!(!is_cuda_error("vmexe for test_cudaErrorDemo not loaded"));
     }
 }

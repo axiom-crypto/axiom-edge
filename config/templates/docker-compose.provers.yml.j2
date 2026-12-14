@@ -1,5 +1,6 @@
 x-edge-worker-template: &edge-worker-template
   image: axiom-edge-gpu
+  restart: on-failure
   cap_add:
     - SYS_NICE
   shm_size: '2gb'
