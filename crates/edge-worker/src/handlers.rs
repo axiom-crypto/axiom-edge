@@ -9,6 +9,8 @@ use axum::{
 use dashmap::DashSet;
 use sdk_v2::StdIn;
 use serde::Serialize;
+#[cfg(not(feature = "mock-provers"))]
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -1916,7 +1918,12 @@ fn run_deferral_tail_merge(
     let slot = &deferral_artifacts.merge_provers;
     let mut cache = slot.lock().unwrap_or_else(|poisoned| {
         let mut cache = poisoned.into_inner();
-        cache.take();
+        // GPU buffer cleanup can panic too. Remove the stale pair first
+        // so its cleanup cannot fail the next proof or poison the slot again.
+        let stale = cache.take();
+        if catch_unwind(AssertUnwindSafe(|| drop(stale))).is_err() {
+            error!("Dropping deferral provers after a failed merge panicked");
+        }
         slot.clear_poison();
         cache
     });
