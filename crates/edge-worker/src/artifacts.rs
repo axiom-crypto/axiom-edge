@@ -58,9 +58,12 @@ mod real_artifacts {
     use sdk_v2::fs::read_object_from_file;
     use sdk_v2::keygen::{AggProvingKey, AppProvingKey, SdkCachedProvingKey};
     use sdk_v2::openvm_circuit::arch::instructions::exe::VmExe;
+    use sdk_v2::prover::{AggProver, DeferralAggProver};
     use sdk_v2::Sdk;
     use sdk_v2::SC;
     use std::path::Path;
+    use std::sync::Mutex;
+    use std::time::Instant;
     use tracing::warn;
     // Halo2/root artifacts — only under `evm-prove`.
     #[cfg(feature = "evm-prove")]
@@ -84,18 +87,36 @@ mod real_artifacts {
         pub halo2_params_reader: Arc<CacheHalo2ParamsReader>,
     }
 
+    /// The SDK contains a thread-local transpiler. Only its two aggregation
+    /// provers need to survive between merges, and both can be shared.
+    pub(crate) struct MergeProvers {
+        pub agg_prover: Arc<AggProver>,
+        pub def_prover: Arc<DeferralAggProver>,
+    }
+
+    impl MergeProvers {
+        pub fn build(cached_pk: &SdkCachedProvingKey<SdkVmConfig>) -> Result<Self> {
+            let start = Instant::now();
+            let sdk = Sdk::from_deferral_cached_proving_key(cached_pk.clone())
+                .map_err(|e| eyre::eyre!("Sdk::from_deferral_cached_proving_key failed: {e}"))?;
+            let provers = Self {
+                agg_prover: sdk.agg_prover(),
+                def_prover: sdk.deferral_agg_prover().ok_or_else(|| {
+                    eyre::eyre!("Reconstructed deferral SDK has no deferral prover")
+                })?,
+            };
+            info!(
+                "Built deferral provers in {}ms",
+                start.elapsed().as_millis()
+            );
+            Ok(provers)
+        }
+    }
+
     /// Deferral-aware artifacts (verify-stark deferral path).
-    ///
-    /// Holds only the serialized `SdkCachedProvingKey` produced by
-    /// `keygen --with-deferral`. The full `Sdk` cannot live in the shared
-    /// `ArtifactStore` — its `Transpiler<F>` carries `Rc<dyn ...>` which is
-    /// `!Send + !Sync` — so each consumer thread reconstructs its own SDK via
-    /// [`Sdk::from_deferral_cached_proving_key`] when it needs one. The
-    /// reconstruction round-trip is verified once at load time (see
-    /// `try_load_deferral`) so a broken artifact surfaces at boot rather than
-    /// at first-prove. The per-worker reconstruction happens at the tail
-    /// flow's entry point (`run_deferral_tail_merge`).
     pub struct DeferralArtifacts {
+        /// Only workers that merge need to keep these keys on the device.
+        pub(crate) merge_provers: Mutex<Option<MergeProvers>>,
         pub cached_pk: Arc<SdkCachedProvingKey<SdkVmConfig>>,
         /// `def_hook_cached_commit` extracted at boot reconstruction. The
         /// VM-tree leaf/internal/internal_recursive provers must be built
@@ -289,7 +310,7 @@ mod real_artifacts {
             // Smoke-test reconstruction once at load time so a broken cached_pk
             // surfaces at boot, not at first-prove. The reconstructed SDK is
             // dropped — it can't be cached in `ArtifactStore` (its transpiler
-            // is `!Send`), so per-worker-thread reconstruction happens later.
+            // is `!Send`).
             info!("Verifying deferral SDK reconstruction round-trip");
             let rebuilt =
                 Sdk::from_deferral_cached_proving_key(cached_pk.clone()).map_err(|e| {
@@ -318,6 +339,7 @@ mod real_artifacts {
             drop(rebuilt);
 
             Ok(Some(DeferralArtifacts {
+                merge_provers: Mutex::new(None),
                 cached_pk: Arc::new(cached_pk),
                 def_hook_cached_commit,
                 def_hook_commit,
