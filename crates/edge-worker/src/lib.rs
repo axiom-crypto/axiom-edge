@@ -7,8 +7,6 @@ pub mod artifacts;
 pub mod config;
 #[cfg(not(feature = "mock-provers"))]
 pub mod deferral_merkle;
-#[cfg(not(feature = "mock-provers"))]
-pub mod deferral_provers;
 pub mod handlers;
 #[cfg(not(feature = "mock-provers"))]
 pub mod openvm_config;

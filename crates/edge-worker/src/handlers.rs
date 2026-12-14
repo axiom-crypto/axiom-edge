@@ -11,13 +11,15 @@ use sdk_v2::StdIn;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::fs;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, instrument, warn};
 
 use protocol::{GeneralProveRequest, MessageEnvelope, ShardedAppProveRequest};
 
+#[cfg(not(feature = "mock-provers"))]
+use crate::artifacts::MergeProvers;
 use crate::prover_pool::{JobType, ProverPool};
 use crate::provers::{InternalProverJob, LeafProverJob, ProverResult, ShardedAppProverJob};
 use crate::result_client::ResultClient;
@@ -1509,7 +1511,7 @@ async fn drive_evm_prep_and_post(
         return;
     };
 
-    let merge_start = deferral_tail.is_some().then(std::time::Instant::now);
+    let merge_start = deferral_tail.is_some().then(Instant::now);
     // Compute the finished (post-merge) proof bytes + serialized merkle bytes.
     // Real deferral proof: run the merge and re-encode. Everything else (a
     // no-deferral proof, or mock mode) ships the raw internal bytes and carries
@@ -1641,7 +1643,7 @@ async fn drive_stark_deferral_merge_and_post(
         return;
     };
 
-    let merge_start = std::time::Instant::now();
+    let merge_start = Instant::now();
     // Decode the raw final internal proof, run the shared tail merge
     // (`prove_def → prove_mixed → wrap`), and re-encode the merged proof and
     // its merkle proofs to wire bytes. The EVM path drives the same
@@ -1719,11 +1721,8 @@ async fn drive_stark_deferral_merge_and_post(
 /// `ProofWithPublicValue` whose `.proof` is the merged inner stark proof
 /// that downstream root prove will consume.
 ///
-/// The proving stages run on the process-wide deferral prover thread
-/// (`crate::deferral_provers`). Only the deferral SDK's aggregation and
-/// deferral-aggregation provers are driven, not `StarkProver::prove`: the
-/// VM-tree's final internal proof is already in hand and only the deferral
-/// merge stages remain.
+/// The final VM proof is already available. Only the two aggregation
+/// provers are needed for the merge, so they can be reused across programs.
 ///
 /// Inputs the manager owns:
 /// - the per-circuit `DeferralInput` bytes — pushed just-in-time to this
@@ -1853,7 +1852,7 @@ fn run_deferral_tail_merge(
                 proof_uuid
             )
         })?;
-    let stark_proof = VmStarkProof {
+    let mut stark_proof = VmStarkProof {
         inner: final_internal_proof.proof.clone(),
         user_pvs_proof,
         deferral_merkle_proofs: None,
@@ -1901,7 +1900,7 @@ fn run_deferral_tail_merge(
         crate::deferral_merkle::extract_deferral_auth_path(&memory_dimensions, &initial_tree);
 
     // Translate the manager-supplied wire metadata into the SDK type.
-    let metadata = SdkInternalLayerMetadata {
+    let mut metadata = SdkInternalLayerMetadata {
         internal_recursive_layer: tail.layer_metadata.internal_recursive_layer,
         internal_node_idx: tail.layer_metadata.internal_node_idx,
         proofs_type: match tail.layer_metadata.proofs_type {
@@ -1912,60 +1911,64 @@ fn run_deferral_tail_merge(
         },
     };
 
-    let uuid = proof_uuid.to_string();
-    let (stark_proof, metadata) =
-        crate::deferral_provers::run(&deferral_artifacts.cached_pk, move |provers| {
-            let mut stark_proof = stark_proof;
-            let mut metadata = metadata;
+    // Both callers already run on a blocking thread. Serialize just the GPU
+    // work, rebuilding the pair if a previous merge panicked while using it.
+    let slot = &deferral_artifacts.merge_provers;
+    let mut cache = slot.lock().unwrap_or_else(|poisoned| {
+        let mut cache = poisoned.into_inner();
+        cache.take();
+        slot.clear_poison();
+        cache
+    });
+    let provers = match cache.as_ref() {
+        Some(provers) => provers,
+        None => cache.insert(MergeProvers::build(&deferral_artifacts.cached_pk)?),
+    };
+    let agg_prover = &provers.agg_prover;
+    let def_prover = &provers.def_prover;
 
-            // 1. prove_def — turn the per-circuit deferral inputs into aggregated
-            //    deferral proofs, then collapse to one `DeferralProof`.
-            info!(
-                "EVM prove[{}]: prove_def over {} deferral input(s)",
-                uuid,
-                def_inputs.len()
-            );
-            let def_hook_proofs = provers
-                .def_prover
-                .multi_deferral_circuit_prover
-                .prove(&def_inputs)
-                .map_err(|e| eyre::eyre!("multi_deferral_circuit_prover.prove failed: {}", e))?;
-            let (def_proof, def_internal_recursive_layer) = provers
-                .def_prover
-                .agg_prover
-                .prove_def(def_hook_proofs)
-                .map_err(|e| eyre::eyre!("agg_prover.prove_def failed: {}", e))?;
+    // 1. prove_def — turn the per-circuit deferral inputs into aggregated
+    //    deferral proofs, then collapse to one `DeferralProof`.
+    info!(
+        "EVM prove[{}]: prove_def over {} deferral input(s)",
+        proof_uuid,
+        def_inputs.len()
+    );
+    let def_hook_proofs = def_prover
+        .multi_deferral_circuit_prover
+        .prove(&def_inputs)
+        .map_err(|e| eyre::eyre!("multi_deferral_circuit_prover.prove failed: {}", e))?;
+    let (def_proof, def_internal_recursive_layer) = def_prover
+        .agg_prover
+        .prove_def(def_hook_proofs)
+        .map_err(|e| eyre::eyre!("agg_prover.prove_def failed: {}", e))?;
 
-            // 2. prove_mixed — fold the deferral aggregation into the VM-tree's
-            //    final internal proof, balancing recursion depths.
-            info!(
-                "EVM prove[{}]: prove_mixed (def_irl={})",
-                uuid, def_internal_recursive_layer
-            );
-            stark_proof = provers
-                .agg_prover
-                .prove_mixed(
-                    stark_proof,
-                    def_proof,
-                    &mut metadata,
-                    def_internal_recursive_layer,
-                )
-                .map_err(|e| eyre::eyre!("agg_prover.prove_mixed failed: {}", e))?;
+    // 2. prove_mixed — fold the deferral aggregation into the VM-tree's
+    //    final internal proof, balancing recursion depths.
+    info!(
+        "EVM prove[{}]: prove_mixed (def_irl={})",
+        proof_uuid, def_internal_recursive_layer
+    );
+    stark_proof = agg_prover
+        .prove_mixed(
+            stark_proof,
+            def_proof,
+            &mut metadata,
+            def_internal_recursive_layer,
+        )
+        .map_err(|e| eyre::eyre!("agg_prover.prove_mixed failed: {}", e))?;
 
-            // 3. wrap_proof — one additional internal_recursive layer to keep
-            //    proof size down (canonical sequence in
-            //    openvm/crates/sdk/src/prover/stark.rs:120-126).
-            info!(
-                "EVM prove[{}]: wrap_proof (one internal_recursive layer)",
-                uuid
-            );
-            stark_proof = provers
-                .agg_prover
-                .wrap_proof(stark_proof, &mut metadata)
-                .map_err(|e| eyre::eyre!("agg_prover.wrap_proof failed: {}", e))?;
-
-            Ok((stark_proof, metadata))
-        })?;
+    // 3. wrap_proof — one additional internal_recursive layer to keep
+    //    proof size down (canonical sequence in
+    //    openvm/crates/sdk/src/prover/stark.rs:120-126).
+    info!(
+        "EVM prove[{}]: wrap_proof (one internal_recursive layer)",
+        proof_uuid
+    );
+    stark_proof = agg_prover
+        .wrap_proof(stark_proof, &mut metadata)
+        .map_err(|e| eyre::eyre!("agg_prover.wrap_proof failed: {}", e))?;
+    drop(cache);
 
     // Read `depth` from `DeferralPvs[DEF_PVS_AIR_ID]` of the merged
     // proof, then finalize both depth-independent paths (zero-pad the
