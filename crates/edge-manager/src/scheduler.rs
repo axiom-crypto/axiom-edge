@@ -442,7 +442,11 @@ impl EdgeProofState {
         let num_workers = self.num_workers;
         let mut freed_a_slot = false;
         for worker in &mut self.workers {
-            if worker.active_proof_count > 0 {
+            if worker
+                .active_proofs
+                .iter()
+                .any(|p| p.step == Step::ShardedAppProve)
+            {
                 // Check if this worker has any segments assigned
                 // Using the same calculation as worker_completed_all_segments
                 let expected_count = if worker.id < num_segments {

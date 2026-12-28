@@ -1290,7 +1290,7 @@ pub async fn proof_result(State(state): State<Arc<AppState>>, body: Bytes) -> im
     );
 
     // Handle ExecuteE2 result specially to set num_segments before scheduling more work.
-    if let ProofResult::ExecuteE2(ref e2_result) = result {
+    if let (ProofResult::ExecuteE2(e2_result), false) = (&result, sealed_for_results) {
         let num_segments = e2_result.state.num_segments;
         match state
             .state_store
@@ -1333,6 +1333,19 @@ pub async fn proof_result(State(state): State<Arc<AppState>>, body: Bytes) -> im
             tokio::spawn(async move {
                 send_work_with_retry(&state_clone, work, 3).await;
             });
+        }
+    } else {
+        // The result that fails a proof counts towards its drain, like the late
+        // ones that follow. It must not start new work.
+        if let Err(e) = state
+            .state_store
+            .worker_drained(&proof_uuid, worker_id, &result)
+            .await
+        {
+            warn!(
+                "Drain accounting failed for proof {} worker {}: {}",
+                proof_uuid, worker_id, e
+            );
         }
     }
 
@@ -2325,6 +2338,59 @@ mod tests {
             .await
             .into_response();
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn worker_error_frees_its_own_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let proof_uuid = "worker-error";
+        let state = test_state(dir.path().to_path_buf());
+        let worker = RegisteredWorker {
+            worker_url: "http://worker-0:8001".to_string(),
+            last_seen: chrono::Utc::now(),
+            worker_role: Default::default(),
+        };
+        state
+            .state_store
+            .init_proof(proof_uuid, vec![(0, worker)], 0);
+        let context = ProofContext::new(
+            proof_uuid.to_string(),
+            ProgramRef::new("test-program", 1),
+            Default::default(),
+        );
+        let proof_state = Arc::new(Mutex::new(ProofState::new(
+            context.clone(),
+            1_000_000,
+            1,
+            4,
+            3,
+            300,
+        )));
+        state
+            .proof_states
+            .insert(proof_uuid.to_string(), proof_state.clone());
+
+        let payload = ResultPayload {
+            worker_id: 0,
+            proof_uuid: proof_uuid.to_string(),
+            result: MessageEnvelope::with_metadata(ProofResult::Error(protocol::ErrorResult {
+                context,
+                step: "app".to_string(),
+                error: "out of memory".to_string(),
+            })),
+        };
+        let body = Bytes::from(bincode::serialize(&payload).unwrap());
+        let resp = proof_result(State(state.clone()), body)
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // No other worker is busy, so the proof fails without a drain wait.
+        assert!(matches!(
+            proof_state.lock().await.status,
+            ProofStatus::Failed(_)
+        ));
+        assert!(!state.state_store.has_any_proofs());
     }
 
     #[tokio::test]
