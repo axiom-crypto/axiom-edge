@@ -492,7 +492,13 @@ pub async fn register_worker(
                 .is_some_and(|id| state.worker_registry.record_instance(worker_id, &id));
             if restarted {
                 warn!("Worker {worker_id} restarted");
-                fail_proofs_on_restarted_worker(&state, worker_id).await;
+                // Spawned so that the cleanup completes even if the worker
+                // drops this request.
+                let cleanup =
+                    tokio::spawn(fail_proofs_on_restarted_worker(state.clone(), worker_id));
+                if let Err(e) = cleanup.await {
+                    error!("Restart cleanup for worker {worker_id} failed: {e}");
+                }
             }
             (
                 StatusCode::OK,
@@ -511,8 +517,18 @@ pub async fn register_worker(
 
 /// Fail every proof that was waiting on work the restarted worker lost.
 /// Proofs with no outstanding work on that worker are unaffected.
-async fn fail_proofs_on_restarted_worker(state: &Arc<AppState>, worker_id: usize) {
+async fn fail_proofs_on_restarted_worker(state: Arc<AppState>, worker_id: usize) {
     for proof_uuid in state.state_store.proof_uuids() {
+        let proof_state = state.proof_states.get(&proof_uuid).map(|s| s.clone());
+        let Some(proof_state) = proof_state else {
+            continue;
+        };
+        // Slots are reserved before the input upload, so until dispatch a busy
+        // slot is not lost work. `start_proof` handles upload and dispatch
+        // failures itself.
+        if proof_state.lock().await.proving_started_at.is_none() {
+            continue;
+        }
         if !state
             .state_store
             .release_worker(&proof_uuid, worker_id)
@@ -522,12 +538,8 @@ async fn fail_proofs_on_restarted_worker(state: &Arc<AppState>, worker_id: usize
         }
         let reason = format!("Worker {worker_id} restarted with unfinished work");
         error!("{reason}; marking proof {proof_uuid} as failing");
-
-        let proof_state = state.proof_states.get(&proof_uuid).map(|s| s.clone());
-        if let Some(proof_state) = proof_state {
-            proof_state.lock().await.mark_failing(reason);
-        }
-        try_finalize_failing_proof(state, &proof_uuid).await;
+        proof_state.lock().await.mark_failing(reason);
+        try_finalize_failing_proof(&state, &proof_uuid).await;
     }
 }
 
@@ -2254,8 +2266,8 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
-    /// State with worker 0 registered as instance `a` and busy with an
-    /// in-progress proof.
+    /// State with worker 0 registered as instance `a` and busy with a
+    /// dispatched proof.
     async fn state_with_busy_worker(dir: PathBuf, proof_uuid: &str) -> Arc<AppState> {
         let mut state = test_state(dir.clone());
         Arc::get_mut(&mut state).unwrap().config.metrics.output_dir = dir;
@@ -2268,7 +2280,8 @@ mod tests {
             ProgramRef::new("test-program", 1),
             Default::default(),
         );
-        let proof_state = ProofState::new(context, 1_000_000, 1, 4, 3, 300);
+        let mut proof_state = ProofState::new(context, 1_000_000, 1, 4, 3, 300);
+        proof_state.proving_started_at = Some(chrono::Utc::now());
         state
             .proof_states
             .insert(proof_uuid.to_string(), Arc::new(Mutex::new(proof_state)));
@@ -2317,6 +2330,19 @@ mod tests {
 
         assert_eq!(proof_status(&state, "p1").await, ProofStatus::InProgress);
         assert!(state.state_store.has_proof("p1"));
+    }
+
+    #[tokio::test]
+    async fn worker_restart_before_dispatch_keeps_proof_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_busy_worker(dir.path().to_path_buf(), "p1").await;
+        let proof_state = state.proof_states.get("p1").unwrap().clone();
+        proof_state.lock().await.proving_started_at = None;
+
+        register_instance(&state, "b").await;
+
+        assert_eq!(proof_status(&state, "p1").await, ProofStatus::InProgress);
+        assert!(!state.state_store.is_fully_drained("p1").await);
     }
 
     #[test]

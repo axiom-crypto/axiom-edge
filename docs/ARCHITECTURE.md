@@ -116,6 +116,8 @@ Each worker process sends a random `instance_id` with its registration, at start
 - If the worker had unfinished work for the active proof, the manager frees its scheduler slots and marks the proof `failing` immediately. The proof becomes `failed` once the other workers drain (about 90 seconds at most).
 - If it had none, the proof continues. It still fails if work is dispatched to the worker before it is ready again.
 
+Until the segment count is known, the manager cannot tell whether a worker has finished its app proofs, so it counts every app worker as having unfinished work.
+
 Work is never retried or reassigned. The manager does not restart workers, and a busy one that dies and never registers again is only caught by the proof timeout.
 
 ### Worker prover-thread death

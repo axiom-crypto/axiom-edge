@@ -323,8 +323,8 @@ impl ProofState {
     }
 
     /// Mark this proof as failing with the given reason. Transient state —
-    /// the manager will transition to `Failed` once workers drain (or TTL).
-    /// No-op once result accumulation seals.
+    /// the manager will transition to `Failed` once workers drain (or TTL,
+    /// which counts from this call). No-op once result accumulation seals.
     pub fn mark_failing(&mut self, reason: String) {
         if self.is_sealed_for_results() {
             return;
@@ -334,6 +334,7 @@ impl ProofState {
             step: "failing".to_string(),
             error: reason.clone(),
         };
+        self.last_updated = Utc::now();
         self.last_error_result = Some(error);
         self.status = ProofStatus::Failing(reason);
         self.notify_completion();
@@ -646,6 +647,15 @@ mod tests {
         assert!(matches!(state.status, ProofStatus::Failing(ref m) if m.contains("timed out")));
         assert!(state.last_error_result.is_some());
         assert_eq!(state.last_error_result.as_ref().unwrap().step, "timeout");
+    }
+
+    #[test]
+    fn test_mark_failing_starts_drain_clock() {
+        let mut state = ProofState::new(make_context(), 1_000_000, 4, 4, 3, 60);
+        let last_result = Utc::now() - chrono::Duration::hours(1);
+        state.last_updated = last_result;
+        state.mark_failing("worker died".to_string());
+        assert!(state.last_updated > last_result);
     }
 
     #[test]
