@@ -65,7 +65,6 @@ mod real_artifacts {
     use sdk_v2::Sdk;
     use sdk_v2::SC;
     use std::path::Path;
-    use std::sync::Mutex;
     use std::time::Instant;
     use tracing::warn;
     // Halo2/root artifacts — only under `evm-prove`.
@@ -93,7 +92,7 @@ mod real_artifacts {
     /// Deferral-aware artifacts (verify-stark deferral path).
     pub struct DeferralArtifacts {
         /// Only workers that merge need to keep these keys on the device.
-        pub(crate) merge_prover: Mutex<Option<Arc<DeferralAggProver>>>,
+        merge_prover: OnceCell<Arc<DeferralAggProver>>,
         pub cached_pk: Arc<SdkCachedProvingKey<SdkVmConfig>>,
         /// `def_hook_cached_commit` extracted at boot reconstruction. The
         /// VM-tree leaf/internal/internal_recursive provers must be built
@@ -109,16 +108,20 @@ mod real_artifacts {
     }
 
     impl DeferralArtifacts {
-        pub(crate) fn build_merge_prover(&self) -> Result<Arc<DeferralAggProver>> {
-            let start = Instant::now();
-            // SDK reconstruction also builds a VM aggregation prover. Drop that
-            // temporary copy before proving and use the pool's copy for the merge.
-            let prover = Sdk::from_deferral_cached_proving_key((*self.cached_pk).clone())
-                .map_err(|e| eyre::eyre!("Sdk::from_deferral_cached_proving_key failed: {e}"))?
-                .deferral_agg_prover()
-                .ok_or_else(|| eyre::eyre!("Reconstructed deferral SDK has no deferral prover"))?;
-            info!("Built deferral prover in {}ms", start.elapsed().as_millis());
-            Ok(prover)
+        pub(crate) fn merge_prover(&self) -> Result<&Arc<DeferralAggProver>> {
+            self.merge_prover.get_or_try_init(|| {
+                let start = Instant::now();
+                // SDK reconstruction also builds a VM aggregation prover. Drop that
+                // temporary copy before proving and use the pool's copy for the merge.
+                let prover = Sdk::from_deferral_cached_proving_key((*self.cached_pk).clone())
+                    .map_err(|e| eyre::eyre!("Sdk::from_deferral_cached_proving_key failed: {e}"))?
+                    .deferral_agg_prover()
+                    .ok_or_else(|| {
+                        eyre::eyre!("Reconstructed deferral SDK has no deferral prover")
+                    })?;
+                info!("Built deferral prover in {}ms", start.elapsed().as_millis());
+                Ok(prover)
+            })
         }
     }
 
@@ -326,7 +329,7 @@ mod real_artifacts {
                 )
             })?;
             let deferral = DeferralArtifacts {
-                merge_prover: Mutex::new(None),
+                merge_prover: OnceCell::new(),
                 cached_pk: Arc::new(cached_pk),
                 def_hook_cached_commit,
                 def_hook_commit,

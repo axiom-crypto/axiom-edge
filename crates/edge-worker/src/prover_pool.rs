@@ -507,8 +507,8 @@ fn merge_parallel_app_results(
 impl ProverPool {
     /// Create a new prover pool.
     ///
-    /// Leaf and internal worker threads eagerly construct their (program-
-    /// agnostic) `*ProverInstance` at boot. App worker threads start
+    /// Leaf and internal worker threads borrow the VM aggregation prover that
+    /// the artifact store built at boot. App worker threads start
     /// unloaded (`Option<(ProgramRef, ProverType)> = None`) and lazily
     /// load on first job that targets a particular program — they look
     /// up `AppExecutionInstances` from `app_ctx.execution_instances`,
@@ -517,7 +517,7 @@ impl ProverPool {
     ///
     /// # Failure handling
     ///
-    /// Prover construction happens *inside* each spawned worker thread, so a
+    /// Root and Halo2 provers are built *inside* their worker threads, so a
     /// construction failure does **not** make this constructor return `Err` or
     /// panic — the affected thread logs the error and exits, leaving its slot
     /// permanently un-initialized (`is_initialized` stays `false`). The node

@@ -9,8 +9,6 @@ use axum::{
 use dashmap::DashSet;
 use sdk_v2::StdIn;
 use serde::Serialize;
-#[cfg(not(feature = "mock-provers"))]
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -1882,25 +1880,8 @@ fn run_deferral_tail_merge(
         },
     };
 
-    // Both callers already run on a blocking thread. Serialize just the GPU
-    // work, rebuilding the deferral prover if a previous merge panicked.
     let agg_prover = edge_artifacts.agg_prover()?;
-    let slot = &deferral_artifacts.merge_prover;
-    let mut cache = slot.lock().unwrap_or_else(|poisoned| {
-        let mut cache = poisoned.into_inner();
-        // GPU buffer cleanup can panic too. Remove the stale prover first
-        // so its cleanup cannot fail the next proof or poison the slot again.
-        let stale = cache.take();
-        if catch_unwind(AssertUnwindSafe(|| drop(stale))).is_err() {
-            error!("Dropping the deferral prover after a failed merge panicked");
-        }
-        slot.clear_poison();
-        cache
-    });
-    let def_prover = match cache.as_ref() {
-        Some(prover) => prover,
-        None => cache.insert(deferral_artifacts.build_merge_prover()?),
-    };
+    let def_prover = deferral_artifacts.merge_prover()?;
 
     // 1. prove_def — turn the per-circuit deferral inputs into aggregated
     //    deferral proofs, then collapse to one `DeferralProof`.
@@ -1943,7 +1924,6 @@ fn run_deferral_tail_merge(
     stark_proof = agg_prover
         .wrap_proof(stark_proof, &mut metadata)
         .map_err(|e| eyre::eyre!("agg_prover.wrap_proof failed: {}", e))?;
-    drop(cache);
 
     // Read `depth` from `DeferralPvs[DEF_PVS_AIR_ID]` of the merged
     // proof, then finalize both depth-independent paths (zero-pad the
