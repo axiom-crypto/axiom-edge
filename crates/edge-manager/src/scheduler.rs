@@ -101,6 +101,8 @@ struct EdgeProofState {
     leaf_pack_threshold: usize,
     /// Per-worker concurrent leaf proof capacity (deployment-wide).
     max_leaf_provers: usize,
+    /// Set once the proof is failing. New work is queued but never assigned.
+    draining: bool,
 }
 
 fn active_step_label(active: &ActiveProof) -> String {
@@ -252,6 +254,7 @@ impl EdgeProofState {
             assigned_leaf_proofs: 0,
             leaf_pack_threshold,
             max_leaf_provers,
+            draining: false,
         }
     }
 
@@ -301,7 +304,9 @@ impl EdgeProofState {
         envelope: MessageEnvelope<GeneralProveRequest>,
         step: Step,
     ) -> Option<AssignedWork> {
-        let worker_idx = if step == Step::LeafProve {
+        let worker_idx = if self.draining {
+            None
+        } else if step == Step::LeafProve {
             find_best_worker_for_leaf(
                 &self.workers,
                 self.assigned_leaf_proofs,
@@ -494,6 +499,9 @@ impl EdgeProofState {
 
     /// Try to dequeue pending work and assign it to an available worker.
     fn try_dequeue_work(&mut self, proof_uuid: &str) -> Result<Option<AssignedWork>> {
+        if self.draining {
+            return Ok(None);
+        }
         if let Some(item) = self.pending.pop() {
             let step = item.step;
 
@@ -736,6 +744,16 @@ impl EdgeStateStore {
             guard.apply_completion(proof_uuid, worker_id, result)?;
         }
         Ok(())
+    }
+
+    /// Stop assigning work for a failing proof, then return whether all its
+    /// workers are idle. In this order, no work can start once the proof counts
+    /// as drained. Returns true if the proof is unknown.
+    pub async fn drain(&self, proof_uuid: &str) -> bool {
+        if let Some(state) = self.proofs.get(proof_uuid).map(|s| s.clone()) {
+            state.lock().await.draining = true;
+        }
+        self.is_fully_drained(proof_uuid).await
     }
 
     /// Free the slot of work that never reached its worker. The worker's other
@@ -1422,6 +1440,24 @@ mod tests {
         let debug = store.proof_debug_state("p1").await.unwrap();
         assert_eq!(debug.workers[0].active_proof_count, 1);
         assert_eq!(debug.workers[0].active_steps.len(), 1);
+    }
+
+    /// A result handler can free its worker's slot and only then enqueue the
+    /// follow-up work. If the proof drains in between, that work must not start.
+    #[tokio::test]
+    async fn test_drain_stops_new_assignments() {
+        let store = EdgeStateStore::new(2);
+        store.init_proof("p1", make_test_workers(1), 48);
+        store.set_num_segments("p1", 0).await.unwrap();
+
+        assert!(store.drain("p1").await);
+
+        let follow_up = store
+            .enqueue_or_assign("p1", make_leaf_envelope("p1", 0, 3), Step::LeafProve)
+            .await
+            .unwrap();
+        assert!(follow_up.is_none());
+        assert!(store.is_fully_drained("p1").await);
     }
 
     /// App results can arrive before `ExecuteE2`. If the proof is failing by

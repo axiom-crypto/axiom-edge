@@ -1666,7 +1666,7 @@ async fn try_finalize_failing_proof(state: &Arc<AppState>, proof_uuid: &str) {
     if !is_failing {
         return;
     }
-    let drained = state.state_store.is_fully_drained(proof_uuid).await;
+    let drained = state.state_store.drain(proof_uuid).await;
     if !drained && !ttl_expired {
         return;
     }
