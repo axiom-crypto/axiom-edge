@@ -74,7 +74,11 @@ pub async fn run_server(config: WorkerConfig) -> Result<()> {
 
     // Initialize artifact store (loads shared keys + per-program vmexes
     // for real provers).
-    ArtifactStore::init(&config.artifacts, programs.clone())?;
+    ArtifactStore::init(
+        &config.artifacts,
+        programs.clone(),
+        config.worker.worker_role,
+    )?;
     if let Some(store) = ArtifactStore::global() {
         info!(
             "Artifact store initialized: programs={}, ready={}",
@@ -106,11 +110,8 @@ pub async fn run_server(config: WorkerConfig) -> Result<()> {
         None
     };
 
-    // Create prover pool. App workers are program-agnostic in the swap
-    // design — they lazily load + swap a `ProverType` on first job per
-    // program. Leaf and internal pools build their prover instances
-    // eagerly at thread startup, as before. The role gates which prover
-    // classes are built (see `ProverPool::new`).
+    // App workers swap programs on demand. Leaf and internal workers use
+    // the deployment's shared VM aggregation prover.
     let prover_pool = ProverPool::new(
         &config.provers,
         config.worker.worker_role,

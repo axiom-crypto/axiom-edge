@@ -3,18 +3,7 @@
 //! This prover handles internal node proving in the recursion tree,
 //! aggregating leaf proofs or other internal proofs.
 //!
-//! # Architecture
-//!
-//! The `InternalProverInstance` struct holds the reusable internal prover components
-//! that are expensive to create. Worker threads create one instance at startup and
-//! reuse it across all jobs via `prove_internal_with_prover`.
-//!
-//! The internal prover handles multiple layer types:
-//! - Layer 0: Aggregates leaf proofs
-//! - Layer 1+: Recursively aggregates internal proofs
-//! - Final proofs include compression
-//!
-//! The `prove_internal` function is used in mock mode and creates instances internally.
+//! Each job borrows the worker's shared VM aggregation prover.
 
 use eyre::Result;
 #[cfg(feature = "mock-provers")]
@@ -122,85 +111,13 @@ fn prove_internal_impl(job: InternalProverJob) -> Result<Vec<ProofResult>> {
 
 #[cfg(not(feature = "mock-provers"))]
 mod real_impl {
-    use super::super::real_prover_types::{
-        ChildVkKind, InternalProver, RecursionEngine, VerifierCircuitType,
-    };
+    use super::super::real_prover_types::{ChildVkKind, RecursionEngine};
     use super::*;
     use crate::artifacts::ArtifactStore;
     use proof::ProofWithPublicValue;
     use protocol::{InternalProof, InternalProofState};
     use sdk_v2::config::MAX_NUM_CHILDREN_INTERNAL;
-    use std::sync::Arc;
-
-    /// Internal prover instance that holds reusable prover state.
-    ///
-    /// This struct is created once per worker thread and reused across jobs.
-    /// It contains all the prover configurations needed for different layers.
-    pub struct InternalProverInstance {
-        /// Prover for layer 0 (aggregates leaf proofs).
-        pub internal_for_leaf_prover: InternalProver,
-        /// Prover for layer 1+ (recursive aggregation).
-        pub internal_recursive_prover: InternalProver,
-    }
-
-    impl InternalProverInstance {
-        /// Create a new internal prover instance from global artifacts.
-        ///
-        /// This should be called once per worker thread at startup.
-        pub fn new() -> Result<Self> {
-            let artifact_store = ArtifactStore::global()
-                .ok_or_else(|| eyre::eyre!("Artifact store not initialized"))?;
-            let edge_artifacts = artifact_store
-                .get_edge_artifacts()
-                .ok_or_else(|| eyre::eyre!("Edge artifacts not loaded"))?;
-
-            // `Some(def_hook_cached_commit)` iff the worker is in
-            // deferral mode. `EdgeArtifacts.agg_stark_pk` already points
-            // at the deferral keyset's `agg_pk` in that case, so
-            // everything else is unchanged.
-            let def_hook_cached_commit = edge_artifacts.def_hook_cached_commit();
-            let is_deferral_deployment = edge_artifacts.is_deferral_deployment();
-
-            info!(
-                "Creating InternalProverInstance (deferral_mode={})",
-                is_deferral_deployment
-            );
-
-            // Layer 0 prover (aggregates leaf proofs).
-            let leaf_vk = Arc::new(edge_artifacts.agg_stark_pk.prefix.leaf.get_vk());
-            let internal_for_leaf_prover: InternalProver = InternalProver::from_pk::<RecursionEngine>(
-                leaf_vk,
-                edge_artifacts.agg_stark_pk.prefix.internal_for_leaf.clone(),
-                VerifierCircuitType::InternalForLeaf,
-                def_hook_cached_commit,
-            );
-            info!("Created internal_for_leaf_prover");
-
-            // Layer 1+ prover (recursive, can verify itself).
-            let internal_for_leaf_vk = Arc::new(
-                edge_artifacts
-                    .agg_stark_pk
-                    .prefix
-                    .internal_for_leaf
-                    .get_vk(),
-            );
-            let internal_recursive_prover: InternalProver =
-                InternalProver::from_pk::<RecursionEngine>(
-                    internal_for_leaf_vk,
-                    edge_artifacts.agg_stark_pk.internal_recursive.clone(),
-                    VerifierCircuitType::InternalRecursive,
-                    def_hook_cached_commit,
-                );
-            info!("Created internal_recursive_prover");
-
-            info!("InternalProverInstance created successfully");
-
-            Ok(Self {
-                internal_for_leaf_prover,
-                internal_recursive_prover,
-            })
-        }
-    }
+    use sdk_v2::prover::AggProver;
 
     /// Execute internal proving using a provided prover instance.
     ///
@@ -215,7 +132,7 @@ mod real_impl {
     ))]
     pub fn prove_internal_with_prover(
         job: InternalProverJob,
-        prover_instance: &InternalProverInstance,
+        agg_prover: &AggProver,
     ) -> ProverResult {
         info!(
             "Starting internal prove (with prover): layer={}, segment=[{}, {}), is_final={}, children={}",
@@ -226,7 +143,7 @@ mod real_impl {
             job.child_proofs.len()
         );
 
-        match prove_internal_impl_with_prover(job, prover_instance) {
+        match prove_internal_impl_with_prover(job, agg_prover) {
             Ok(results) => ProverResult::Success(results),
             Err(e) => ProverResult::Error(format!("Internal prove failed: {}", e)),
         }
@@ -234,7 +151,7 @@ mod real_impl {
 
     fn prove_internal_impl_with_prover(
         job: InternalProverJob,
-        prover_instance: &InternalProverInstance,
+        agg_prover: &AggProver,
     ) -> Result<Vec<ProofResult>> {
         // Validate inputs
         if job.child_proofs.is_empty() {
@@ -276,7 +193,7 @@ mod real_impl {
                 proofs.len()
             );
             // ChildVkKind::Standard because children are leaf proofs.
-            prover_instance
+            agg_prover
                 .internal_for_leaf_prover
                 .agg_prove_no_def::<RecursionEngine>(&proofs, ChildVkKind::Standard)?
         } else if job.layer_idx == 1 {
@@ -286,7 +203,7 @@ mod real_impl {
             );
             // ChildVkKind::Standard because children are internal_for_leaf
             // (NOT internal_recursive).
-            prover_instance
+            agg_prover
                 .internal_recursive_prover
                 .agg_prove_no_def::<RecursionEngine>(&proofs, ChildVkKind::Standard)?
         } else {
@@ -297,7 +214,7 @@ mod real_impl {
             );
             // ChildVkKind::RecursiveSelf because children are from
             // internal_recursive_pk.
-            prover_instance
+            agg_prover
                 .internal_recursive_prover
                 .agg_prove_no_def::<RecursionEngine>(&proofs, ChildVkKind::RecursiveSelf)?
         };
@@ -332,7 +249,7 @@ mod real_impl {
 
             // Single wrap: aggregate internal_proof into internal_recursive.
             info!("Wrap: agg_prove with RecursiveSelf");
-            let wrapped_proof = prover_instance
+            let wrapped_proof = agg_prover
                 .internal_recursive_prover
                 .agg_prove_no_def::<RecursionEngine>(
                     &[internal_proof],
@@ -394,19 +311,14 @@ mod real_impl {
         Ok(vec![ProofResult::Internal(result)])
     }
 
-    /// Legacy implementation that creates its own prover instances.
-    ///
-    /// This is kept for backward compatibility but should be avoided in favor
-    /// of `prove_internal_with_prover` which reuses prover instances.
     pub fn prove_internal_impl(job: InternalProverJob) -> Result<Vec<ProofResult>> {
-        // Create a temporary prover instance (inefficient - avoid in production)
-        let prover_instance = InternalProverInstance::new()?;
-        prove_internal_impl_with_prover(job, &prover_instance)
+        let prover = ArtifactStore::agg_prover()?;
+        prove_internal_impl_with_prover(job, &prover)
     }
 }
 
 #[cfg(not(feature = "mock-provers"))]
-pub use real_impl::{prove_internal_with_prover, InternalProverInstance};
+pub use real_impl::prove_internal_with_prover;
 
 #[cfg(not(feature = "mock-provers"))]
 fn prove_internal_impl(job: InternalProverJob) -> Result<Vec<ProofResult>> {

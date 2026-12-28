@@ -74,6 +74,7 @@ mod verify {
             // proof, so we can rebuild the deferral-aware VK from it directly
             // (fast, no keygen). Off otherwise (today's non-deferral path).
             args.deferral,
+            None,
         )
         .wrap_err("Failed to load Edge artifacts")?;
 

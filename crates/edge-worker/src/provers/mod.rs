@@ -16,16 +16,8 @@
 //! final internal proof drives them in-process via the prover pool's
 //! dedicated root/halo2 worker threads.
 //!
-//! # Architecture
-//!
-//! Each prover type has:
-//! - A job struct (e.g., `ShardedAppProverJob`) containing job parameters
-//! - A prover instance struct (e.g., `AppProverInstance`) that holds reusable prover state
-//! - A `prove_*` function for mock mode (creates instances internally)
-//! - A `prove_*_with_prover` function for real mode (uses provided instance)
-//!
-//! The ProverPool creates prover instances at worker startup and passes them
-//! to job functions, ensuring efficient reuse of expensive GPU/VM state.
+//! Leaf and internal jobs use the same VM aggregation prover as the
+//! deferral merge. App, root and Halo2 workers keep thread-local state.
 
 #[cfg(any(feature = "evm-prove", feature = "mock-provers"))]
 mod halo2_prover;
@@ -45,9 +37,9 @@ pub use sharded_app_prover::prove_sharded_app;
 
 // Export prover instance types and _with_prover functions for real mode
 #[cfg(not(feature = "mock-provers"))]
-pub use internal_prover::{prove_internal_with_prover, InternalProverInstance};
+pub use internal_prover::prove_internal_with_prover;
 #[cfg(not(feature = "mock-provers"))]
-pub use leaf_prover::{prove_leaf_with_prover, LeafProverInstance};
+pub use leaf_prover::prove_leaf_with_prover;
 #[cfg(not(feature = "mock-provers"))]
 pub use sharded_app_prover::{
     build_gpu_prover, create_parallel_prove_jobs, prove_sharded_app_with_prover,
@@ -162,7 +154,7 @@ pub struct Halo2ProverJob {
 
 #[cfg(not(feature = "mock-provers"))]
 pub mod real_prover_types {
-    use sdk_v2::config::{MAX_NUM_CHILDREN_INTERNAL, MAX_NUM_CHILDREN_LEAF};
+    use sdk_v2::config::MAX_NUM_CHILDREN_INTERNAL;
 
     // Type alias - sdk_v2::DefaultStarkEngine resolves to GPU or CPU engine
     // based on whether the cuda feature is enabled on sdk-v2
@@ -174,13 +166,6 @@ pub mod real_prover_types {
 
     #[cfg(not(feature = "cuda"))]
     pub type SdkVmBuilder = openvm_sdk_config::SdkVmCpuBuilder;
-
-    // Prover type aliases based on GPU feature
-    #[cfg(not(feature = "cuda"))]
-    pub type LeafProver = continuations_v2::prover::InnerCpuProver<MAX_NUM_CHILDREN_LEAF>;
-
-    #[cfg(feature = "cuda")]
-    pub type LeafProver = continuations_v2::prover::InnerGpuProver<MAX_NUM_CHILDREN_LEAF>;
 
     #[cfg(not(feature = "cuda"))]
     pub type InternalProver = continuations_v2::prover::InnerCpuProver<MAX_NUM_CHILDREN_INTERNAL>;

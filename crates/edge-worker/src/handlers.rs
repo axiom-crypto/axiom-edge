@@ -20,8 +20,6 @@ use tracing::{error, info, instrument, warn};
 
 use protocol::{GeneralProveRequest, MessageEnvelope, ShardedAppProveRequest};
 
-#[cfg(not(feature = "mock-provers"))]
-use crate::artifacts::MergeProvers;
 use crate::prover_pool::{JobType, ProverPool};
 use crate::provers::{InternalProverJob, LeafProverJob, ProverResult, ShardedAppProverJob};
 use crate::result_client::ResultClient;
@@ -1885,25 +1883,24 @@ fn run_deferral_tail_merge(
     };
 
     // Both callers already run on a blocking thread. Serialize just the GPU
-    // work, rebuilding the pair if a previous merge panicked while using it.
-    let slot = &deferral_artifacts.merge_provers;
+    // work, rebuilding the deferral prover if a previous merge panicked.
+    let agg_prover = edge_artifacts.agg_prover()?;
+    let slot = &deferral_artifacts.merge_prover;
     let mut cache = slot.lock().unwrap_or_else(|poisoned| {
         let mut cache = poisoned.into_inner();
-        // GPU buffer cleanup can panic too. Remove the stale pair first
+        // GPU buffer cleanup can panic too. Remove the stale prover first
         // so its cleanup cannot fail the next proof or poison the slot again.
         let stale = cache.take();
         if catch_unwind(AssertUnwindSafe(|| drop(stale))).is_err() {
-            error!("Dropping deferral provers after a failed merge panicked");
+            error!("Dropping the deferral prover after a failed merge panicked");
         }
         slot.clear_poison();
         cache
     });
-    let provers = match cache.as_ref() {
-        Some(provers) => provers,
-        None => cache.insert(MergeProvers::build(&deferral_artifacts.cached_pk)?),
+    let def_prover = match cache.as_ref() {
+        Some(prover) => prover,
+        None => cache.insert(deferral_artifacts.build_merge_prover()?),
     };
-    let agg_prover = &provers.agg_prover;
-    let def_prover = &provers.def_prover;
 
     // 1. prove_def — turn the per-circuit deferral inputs into aggregated
     //    deferral proofs, then collapse to one `DeferralProof`.

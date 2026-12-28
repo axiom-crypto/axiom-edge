@@ -31,7 +31,7 @@
 
 use eyre::Result;
 use once_cell::sync::OnceCell;
-use protocol::ProgramRef;
+use protocol::{ProgramRef, WorkerRole};
 #[cfg(not(feature = "mock-provers"))]
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -56,6 +56,7 @@ mod real_artifacts {
     // Deferral artifacts (unconditional — deferral proving is STARK-level and
     // does not need `root-prover`/`evm-prove`; only halo2/root wrapping does).
     use openvm_stark_sdk::config::baby_bear_poseidon2::Digest;
+    use sdk_v2::config::AggregationTreeConfig;
     use sdk_v2::fs::read_object_from_file;
     use sdk_v2::keygen::{AggProvingKey, AppProvingKey, SdkCachedProvingKey};
     use sdk_v2::openvm_circuit::arch::instructions::exe::VmExe;
@@ -89,36 +90,10 @@ mod real_artifacts {
         pub halo2_params_reader: Arc<CacheHalo2ParamsReader>,
     }
 
-    /// The SDK contains a thread-local transpiler. Only its two aggregation
-    /// provers need to survive between merges, and both can be shared.
-    pub(crate) struct MergeProvers {
-        pub agg_prover: Arc<AggProver>,
-        pub def_prover: Arc<DeferralAggProver>,
-    }
-
-    impl MergeProvers {
-        pub fn build(cached_pk: &SdkCachedProvingKey<SdkVmConfig>) -> Result<Self> {
-            let start = Instant::now();
-            let sdk = Sdk::from_deferral_cached_proving_key(cached_pk.clone())
-                .map_err(|e| eyre::eyre!("Sdk::from_deferral_cached_proving_key failed: {e}"))?;
-            let provers = Self {
-                agg_prover: sdk.agg_prover(),
-                def_prover: sdk.deferral_agg_prover().ok_or_else(|| {
-                    eyre::eyre!("Reconstructed deferral SDK has no deferral prover")
-                })?,
-            };
-            info!(
-                "Built deferral provers in {}ms",
-                start.elapsed().as_millis()
-            );
-            Ok(provers)
-        }
-    }
-
     /// Deferral-aware artifacts (verify-stark deferral path).
     pub struct DeferralArtifacts {
         /// Only workers that merge need to keep these keys on the device.
-        pub(crate) merge_provers: Mutex<Option<MergeProvers>>,
+        pub(crate) merge_prover: Mutex<Option<Arc<DeferralAggProver>>>,
         pub cached_pk: Arc<SdkCachedProvingKey<SdkVmConfig>>,
         /// `def_hook_cached_commit` extracted at boot reconstruction. The
         /// VM-tree leaf/internal/internal_recursive provers must be built
@@ -131,6 +106,20 @@ mod real_artifacts {
         /// deferral-aware root prover (whose root circuit binds to the
         /// deferral-path hook commit, not the cached one).
         pub def_hook_commit: Digest,
+    }
+
+    impl DeferralArtifacts {
+        pub(crate) fn build_merge_prover(&self) -> Result<Arc<DeferralAggProver>> {
+            let start = Instant::now();
+            // SDK reconstruction also builds a VM aggregation prover. Drop that
+            // temporary copy before proving and use the pool's copy for the merge.
+            let prover = Sdk::from_deferral_cached_proving_key((*self.cached_pk).clone())
+                .map_err(|e| eyre::eyre!("Sdk::from_deferral_cached_proving_key failed: {e}"))?
+                .deferral_agg_prover()
+                .ok_or_else(|| eyre::eyre!("Reconstructed deferral SDK has no deferral prover"))?;
+            info!("Built deferral prover in {}ms", start.elapsed().as_millis());
+            Ok(prover)
+        }
     }
 
     pub struct LoadedProgram {
@@ -153,6 +142,9 @@ mod real_artifacts {
     pub struct EdgeArtifacts {
         pub app_pk: Arc<AppProvingKey<SdkVmConfig>>,
         pub agg_stark_pk: Arc<AggProvingKey>,
+        /// Leaf, internal and merge jobs share read-only device keys. OpenVM
+        /// creates a fresh engine and proving context for each aggregation.
+        agg_prover: Option<Arc<AggProver>>,
         /// vmexe keyed by (name, version).
         pub programs: HashMap<ProgramRef, LoadedProgram>,
         /// Root + halo2 keys + KZG params reader. The field itself is
@@ -165,7 +157,7 @@ mod real_artifacts {
         /// than panicking.
         #[cfg(feature = "evm-prove")]
         pub evm: Option<EvmArtifacts>,
-        /// Deferral-aware proving artifacts. Under `evm-prove`:
+        /// Deferral-aware proving artifacts.
         /// `Some(...)` when `enable_deferral` is set (the cached_pk loads from
         /// `<artifacts_path>/deferral/cached_pk`, or boot hard-fails); `None`
         /// when deferral is disabled. The non-deferral path keeps working
@@ -175,6 +167,12 @@ mod real_artifacts {
     }
 
     impl EdgeArtifacts {
+        pub(crate) fn agg_prover(&self) -> Result<&Arc<AggProver>> {
+            self.agg_prover
+                .as_ref()
+                .ok_or_else(|| eyre::eyre!("VM aggregation prover not loaded"))
+        }
+
         pub(crate) fn initial_deferral_path(&self, program: &ProgramRef) -> Result<&[Digest]> {
             let loaded = self
                 .programs
@@ -183,45 +181,24 @@ mod real_artifacts {
             Ok(loaded.initial_deferral_path(self.app_pk.app_vm_pk.vm_config.as_ref()))
         }
 
-        /// Load shared keys plus a vmexe for each entry in `programs`.
-        ///
-        /// **Deferral mode is a deployment toggle.** When
-        /// `enable_deferral` is set and the cached pk loads
-        /// cleanly, the deferral keyset becomes the worker's *single*
-        /// keyset: `app_pk`, `agg_stark_pk`, and `evm.root_pk` all come
-        /// from `cached_pk.{app_pk, agg_pk, root_pk}` (the on-disk
-        /// `<base>/app_pk` / `<base>/agg_stark_pk` / `<base>/root_pk`
-        /// files are NOT required in that mode — the cached pk carries
-        /// deferral-aware versions of all three). Switching modes is a
-        /// reconfigure + redeploy; there is no per-job dual-keyset
-        /// routing.
-        ///
-        /// In the default (non-deferral) case the loader keeps today's
-        /// behavior byte-identical: stark files load from disk, `evm`
-        /// loads best-effort, `deferral` stays `None`.
+        /// Only STARK workers retain the VM aggregation prover. The offline
+        /// verifier and dedicated EVM workers just need the keys.
         pub fn load_from_disk(
             base_path: &Path,
             programs: &[ProgramRef],
             #[cfg(feature = "evm-prove")] halo2_pk_path: Option<&Path>,
             enable_deferral: bool,
+            worker_role: Option<WorkerRole>,
         ) -> Result<Self> {
-            // Load the deferral cached pk first (if enabled). In
-            // deferral mode this becomes the single source of
-            // `app_pk`/`agg_stark_pk`/`root_pk` for the rest of the boot
-            // path. Derived from `base_path` (like the other shared keys);
-            // a hard error if enabled but missing.
-            let deferral = Self::try_load_deferral(base_path, enable_deferral)?;
-            let in_deferral_mode = deferral.is_some();
-
-            let (app_pk, agg_stark_pk) = if in_deferral_mode {
-                let d = deferral.as_ref().expect("checked above");
-                info!(
-                    "Deferral mode: sourcing app_pk + agg_stark_pk from cached_pk; \
-                     disk app_pk/agg_stark_pk not consulted"
-                );
+            let runs_stark = worker_role.is_some_and(WorkerRole::runs_stark_proving);
+            let (app_pk, agg_stark_pk, agg_prover, deferral) = if enable_deferral {
+                // A deferral deployment uses this keyset even for jobs with no deferred calls.
+                let (deferral, agg_prover) = Self::load_deferral(base_path)?;
                 (
-                    Arc::new(d.cached_pk.app_pk.clone()),
-                    Arc::new(d.cached_pk.agg_pk.clone()),
+                    Arc::new(deferral.cached_pk.app_pk.clone()),
+                    Arc::new(deferral.cached_pk.agg_pk.clone()),
+                    runs_stark.then_some(agg_prover),
+                    Some(deferral),
                 )
             } else {
                 let app_pk_path = base_path.join("app_pk");
@@ -232,7 +209,15 @@ mod real_artifacts {
 
                 info!("Loading agg_stark_pk from {}", agg_stark_pk_path.display());
                 let agg_stark_pk: AggProvingKey = read_object_from_file(&agg_stark_pk_path)?;
-                (Arc::new(app_pk), Arc::new(agg_stark_pk))
+                let agg_prover = runs_stark.then(|| {
+                    Arc::new(AggProver::from_pk(
+                        Arc::new(app_pk.get_app_vk().vk),
+                        agg_stark_pk.clone(),
+                        AggregationTreeConfig::default(),
+                        None,
+                    ))
+                });
+                (Arc::new(app_pk), Arc::new(agg_stark_pk), agg_prover, None)
             };
 
             let mut program_map = HashMap::with_capacity(programs.len());
@@ -263,6 +248,7 @@ mod real_artifacts {
             Ok(Self {
                 app_pk,
                 agg_stark_pk,
+                agg_prover,
                 programs: program_map,
                 #[cfg(feature = "evm-prove")]
                 evm,
@@ -270,13 +256,7 @@ mod real_artifacts {
             })
         }
 
-        /// Convenience: `Some(def_hook_cached_commit)` when this worker
-        /// is deferral-configured, `None` otherwise. The leaf/internal
-        /// prover construction passes this directly into
-        /// `*Prover::from_pk(.., def_hook_cached_commit)` — so the
-        /// deferral hook AIR ships with the circuit when the deployment
-        /// is in deferral mode, and is absent (today's path) when it
-        /// isn't.
+        /// The root worker needs the cached hook when building its retry prover.
         pub fn def_hook_cached_commit(&self) -> Option<Digest> {
             self.deferral.as_ref().map(|d| d.def_hook_cached_commit)
         }
@@ -307,24 +287,7 @@ mod real_artifacts {
             self.deferral.is_some()
         }
 
-        /// Load the deferral cached pk when `enable_deferral` is set. The
-        /// cached_pk lives at the conventional `{base_path}/deferral/cached_pk`
-        /// (alongside the other shared keys), so the location is derived, not
-        /// configured — see `ArtifactsConfig::enable_deferral`.
-        ///
-        /// `enable_deferral == false` → `Ok(None)` (today's non-deferral path,
-        /// byte-identical). `enable_deferral == true` → the cached_pk MUST load
-        /// and reconstruct cleanly; any failure is a hard error so a deferral
-        /// deployment can never silently boot as non-deferral.
-        fn try_load_deferral(
-            base_path: &Path,
-            enable_deferral: bool,
-        ) -> Result<Option<DeferralArtifacts>> {
-            if !enable_deferral {
-                info!("Deferral disabled; worker will serve non-deferral proofs only");
-                return Ok(None);
-            }
-
+        fn load_deferral(base_path: &Path) -> Result<(DeferralArtifacts, Arc<AggProver>)> {
             let path = base_path.join("deferral").join("cached_pk");
             info!(
                 "Loading deferral SdkCachedProvingKey from {}",
@@ -339,10 +302,8 @@ mod real_artifacts {
                     )
                 })?;
 
-            // Smoke-test reconstruction once at load time so a broken cached_pk
-            // surfaces at boot, not at first-prove. The reconstructed SDK is
-            // dropped — it can't be cached in `ArtifactStore` (its transpiler
-            // is `!Send`).
+            // Validate the keyset at boot and keep the VM prover built by the SDK.
+            // Only a worker that merges retains a deferral prover between jobs.
             info!("Verifying deferral SDK reconstruction round-trip");
             let rebuilt =
                 Sdk::from_deferral_cached_proving_key(cached_pk.clone()).map_err(|e| {
@@ -352,10 +313,6 @@ mod real_artifacts {
                     )
                 })?;
 
-            // Extract the two deferral-path commits while we have the SDK in
-            // hand — they're cheap to copy out and are needed at
-            // leaf/internal/root prover construction time without
-            // re-reconstructing the SDK (which is `!Send + !Sync`).
             let def_hook_cached_commit = rebuilt.def_hook_cached_commit().ok_or_else(|| {
                 eyre::eyre!(
                     "Reconstructed deferral SDK from {} but def_hook_cached_commit() returned None",
@@ -368,14 +325,13 @@ mod real_artifacts {
                     path.display()
                 )
             })?;
-            drop(rebuilt);
-
-            Ok(Some(DeferralArtifacts {
-                merge_provers: Mutex::new(None),
+            let deferral = DeferralArtifacts {
+                merge_prover: Mutex::new(None),
                 cached_pk: Arc::new(cached_pk),
                 def_hook_cached_commit,
                 def_hook_commit,
-            }))
+            };
+            Ok((deferral, rebuilt.agg_prover()))
         }
 
         #[cfg(feature = "evm-prove")]
@@ -474,7 +430,11 @@ mod real_artifacts {
         /// Initialize the global artifact store and load all configured
         /// artifacts. On load failure, the store still initializes but
         /// `is_ready()` returns false and `/readyz` reports not ready.
-        pub fn init(config: &ArtifactsConfig, programs: Vec<ProgramRef>) -> Result<()> {
+        pub fn init(
+            config: &ArtifactsConfig,
+            programs: Vec<ProgramRef>,
+            role: WorkerRole,
+        ) -> Result<()> {
             let artifacts_path = config
                 .artifacts_path
                 .clone()
@@ -496,6 +456,7 @@ mod real_artifacts {
                 #[cfg(feature = "evm-prove")]
                 halo2_pk_path.as_deref(),
                 enable_deferral,
+                Some(role),
             );
 
             let edge_artifacts = match load_result {
@@ -529,6 +490,15 @@ mod real_artifacts {
 
         pub fn global() -> Option<Arc<ArtifactStore>> {
             ARTIFACT_STORE.get().cloned()
+        }
+
+        pub(crate) fn agg_prover() -> Result<Arc<AggProver>> {
+            let store =
+                Self::global().ok_or_else(|| eyre::eyre!("Artifact store not initialized"))?;
+            let artifacts = store
+                .get_edge_artifacts()
+                .ok_or_else(|| eyre::eyre!("Edge artifacts not loaded"))?;
+            Ok(artifacts.agg_prover()?.clone())
         }
 
         /// Shared deployment-level proving keys and the per-program vmexe
@@ -603,7 +573,11 @@ mod mock_artifacts {
         /// tests routinely spawn multiple workers in the same process, and
         /// a second `init` should be a no-op (first config wins) rather
         /// than an error.
-        pub fn init(config: &ArtifactsConfig, programs: Vec<ProgramRef>) -> Result<()> {
+        pub fn init(
+            config: &ArtifactsConfig,
+            programs: Vec<ProgramRef>,
+            _role: WorkerRole,
+        ) -> Result<()> {
             if ARTIFACT_STORE.get().is_some() {
                 return Ok(());
             }

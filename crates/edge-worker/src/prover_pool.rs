@@ -1,23 +1,15 @@
 //! Thread-pinned prover pool for GPU proving.
 //!
-//! Each prover is created on its own OS thread and lives for the worker lifetime.
-//! Provers are !Send + !Sync because they hold GPU state.
-//!
-//! # Architecture
-//!
-//! The pool creates typed worker threads that each own a prover instance:
-//! - App workers own an `AppProverInstance` (VM + interpreter)
-//! - Leaf workers own a `LeafProver`
-//! - Internal workers own an `InternalProverInstance` (multiple proving keys)
-//!
-//! Job functions receive references to these prover instances rather than
-//! creating their own, ensuring provers are reused across jobs.
+//! App workers own their VM state. Leaf and internal workers share
+//! the same aggregation keys across threads and programs.
 
 use crossbeam::channel::{bounded, Receiver, Sender};
 use eyre::Result;
 #[cfg(not(feature = "mock-provers"))]
 use once_cell::sync::Lazy;
 use protocol::{ProgramRef, WorkerRole};
+#[cfg(not(feature = "mock-provers"))]
+use sdk_v2::prover::AggProver;
 #[cfg(not(feature = "mock-provers"))]
 use std::collections::BTreeMap;
 #[cfg(not(feature = "mock-provers"))]
@@ -32,6 +24,8 @@ use tokio::sync::{oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
+#[cfg(not(feature = "mock-provers"))]
+use crate::artifacts::ArtifactStore;
 use crate::config::ProversConfig;
 #[cfg(any(feature = "evm-prove", feature = "mock-provers"))]
 use crate::provers::{Halo2ProverJob, RootProverJob};
@@ -39,9 +33,7 @@ use crate::provers::{InternalProverJob, LeafProverJob, ProverResult, ShardedAppP
 
 // Re-export prover instance types for use by worker threads
 #[cfg(not(feature = "mock-provers"))]
-pub use crate::provers::{
-    AppExecutionInstances, InternalProverInstance, LeafProverInstance, ProverType,
-};
+pub use crate::provers::{AppExecutionInstances, ProverType};
 #[cfg(all(not(feature = "mock-provers"), feature = "evm-prove"))]
 pub use crate::provers::{Halo2ProverInstance, RootProverInstance};
 
@@ -141,14 +133,8 @@ impl<J, O> WorkerHandle<J, O> {
     }
 }
 
-/// Describes a "uniform" worker kind (leaf, internal, root, halo2): one that
-/// builds a single prover instance at boot and then runs jobs against it in
-/// the shared [`ProverPool::worker_loop`]. App is deliberately *not* a
-/// `WorkerKind` — its loop body does lazy per-program GPU swapping and stays
-/// bespoke.
-///
-/// `init` and `run` execute *inside* the worker thread, so the `!Send`
-/// `Instance` never crosses a thread boundary.
+/// Leaf, internal, root and Halo2 workers initialize once on their own
+/// thread. App workers have a separate loop for per-program GPU swaps.
 trait WorkerKind {
     type Job: Send + 'static;
     type Output: Send + 'static;
@@ -202,14 +188,14 @@ impl WorkerKind for LeafKind {
 impl WorkerKind for LeafKind {
     type Job = LeafProverJobWrapper;
     type Output = ProverResult;
-    type Instance = LeafProverInstance;
+    type Instance = Arc<AggProver>;
     const NAME_PREFIX: &'static str = "leaf-prover";
 
-    fn init() -> eyre::Result<LeafProverInstance> {
-        LeafProverInstance::new()
+    fn init() -> eyre::Result<Self::Instance> {
+        ArtifactStore::agg_prover()
     }
 
-    fn run(name: &str, inst: &LeafProverInstance, job: LeafProverJobWrapper) -> ProverResult {
+    fn run(name: &str, inst: &Self::Instance, job: LeafProverJobWrapper) -> ProverResult {
         match job {
             LeafProverJobWrapper::Leaf(j) => {
                 let proof_uuid = j.context.proof_uuid.clone();
@@ -275,18 +261,14 @@ impl WorkerKind for InternalKind {
 impl WorkerKind for InternalKind {
     type Job = InternalProverJobWrapper;
     type Output = ProverResult;
-    type Instance = InternalProverInstance;
+    type Instance = Arc<AggProver>;
     const NAME_PREFIX: &'static str = "internal-prover";
 
-    fn init() -> eyre::Result<InternalProverInstance> {
-        InternalProverInstance::new()
+    fn init() -> eyre::Result<Self::Instance> {
+        ArtifactStore::agg_prover()
     }
 
-    fn run(
-        _name: &str,
-        inst: &InternalProverInstance,
-        job: InternalProverJobWrapper,
-    ) -> ProverResult {
+    fn run(_name: &str, inst: &Self::Instance, job: InternalProverJobWrapper) -> ProverResult {
         match job {
             InternalProverJobWrapper::Internal(j) => {
                 crate::provers::prove_internal_with_prover(j, inst)
@@ -469,16 +451,13 @@ impl Drop for ActiveLeafJobScope {
 
 /// Thread-pinned prover pool.
 ///
-/// Manages worker threads that each own exactly one prover instance.
 /// Jobs are dispatched to available workers.
 ///
 /// **Multi-ELF (swap design):** the app pool is a flat `Vec<AppWorkerHandle>`
 /// of size `max_app_provers`. Each app worker holds an
 /// `Option<(ProgramRef, ProverType)>` and lazily (re)builds the GPU
-/// prover when a job for a different program arrives. At idle, all
-/// workers' option is `None` → zero GPU memory. Leaf and internal pools
-/// are program-agnostic (they verify STARK proofs by VK) so they stay
-/// as flat vectors with eagerly-built provers.
+/// prover when a job for a different program arrives. Leaf and internal
+/// workers use the same aggregation prover for every program.
 pub struct ProverPool {
     /// Flat pool of `max_app_provers` workers. Workers self-load the
     /// right `ProverType` on every job; load-on-first-use, drop+rebuild
