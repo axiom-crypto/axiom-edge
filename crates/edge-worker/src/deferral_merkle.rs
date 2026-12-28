@@ -12,11 +12,8 @@
 //!   segment proves (`sharded_app_prover.rs`); it builds the final memory
 //!   tree and extracts the **depth-independent** `(DEFERRAL_AS, 0)` path
 //!   here (`extract_deferral_auth_path`).
-//! - **Tail worker** (`handlers.rs::run_deferral_tail_merge`) recomputes
-//!   the initial path locally from the exe (`build_initial_memory_tree` +
-//!   `extract_deferral_auth_path`), finalizes both with `depth` from the
-//!   merged proof's `DeferralPvs` (`finalize_deferral_path`), and attaches
-//!   them to the `VmStarkProof` before root.
+//! - **Tail worker** reads the cached initial path for this executable and
+//!   finalizes both paths with the depth from the merged proof.
 //!
 //! Why split? `depth` only exists after `prove_mixed` runs on the tail,
 //! but the path's depth-dependent prefix is just a zero-pad — the
@@ -106,16 +103,8 @@ pub fn finalize_deferral_path(path: &[[F; DIGEST_SIZE]], depth: usize) -> Vec<[F
 /// Build the initial memory merkle tree for `exe` — the tree rooted at
 /// the program's static memory image before any execution.
 ///
-/// `stdin` is fed via the hint stream and is NOT pre-loaded into
-/// addressable memory (the initial memory tree is free and deterministic
-/// from the exe), so the initial memory image (and its
-/// merkle root) is fully determined by `exe.init_memory` and the system
-/// config — no executor state needed.
-///
-/// Equivalent to openvm `stark.rs:82-96`'s pre-`prove` initial-tree path,
-/// but reachable without `app_prover.instance().state()` (which the tail
-/// worker no longer holds — the deferral-SDK reconstruction in
-/// `run_deferral_tail_merge` builds and discards its own AppProver).
+/// The guest receives input through the hint stream, so its initial
+/// memory depends only on the executable and deployment config.
 pub fn build_initial_memory_tree(
     exe: &VmExe<F>,
     system_config: &SystemConfig,
@@ -148,33 +137,18 @@ pub fn build_memory_tree(
 /// A deferral-configured verifying key requires *every* proof — even one
 /// with an empty deferral accumulator — to carry `DeferralMerkleProofs`
 /// (`openvm/crates/verify/src/lib.rs:329` → `MissingDeferralMerkleProofs`).
-/// For a real deferral proof edge splits this build across the terminal app
-/// worker (final path) and the tail worker (initial path + `depth`
-/// finalization). A no-deferral proof has no tail worker, so the terminal
-/// app worker — the only stage holding BOTH the exe (initial memory image)
-/// and the post-execution final memory — builds the whole thing here.
-///
-/// At `depth == 0`, `finalize_deferral_path` is the identity (nothing is
-/// zero-padded), so this is just the initial + final `(DEFERRAL_AS, 0)` auth
-/// paths. Correctness: the verifier requires `initial_merkle_proof[i] ==
-/// final_merkle_proof[i]` for `i in 0..address_height` (`deferral.rs:75`); a
-/// no-deferral program never writes `DEFERRAL_AS`, so that subtree is
-/// identical in the initial and final images and the within-address
-/// siblings match.
+/// At depth zero the initial path is used unchanged.
 pub fn depth0_deferral_merkle_proofs(
-    exe: &VmExe<F>,
+    initial_path: &[[F; DIGEST_SIZE]],
     system_config: &SystemConfig,
     final_memory: &AddressMap,
     hasher: &Poseidon2Hasher<F>,
 ) -> verify_stark::deferral::DeferralMerkleProofs<F> {
     let memory_dimensions = system_config.memory_config.memory_dimensions();
-    let initial_tree = build_initial_memory_tree(exe, system_config);
     let final_tree = build_memory_tree(final_memory, &memory_dimensions, hasher);
-    let initial_path = extract_deferral_auth_path(&memory_dimensions, &initial_tree);
-    let final_path = extract_deferral_auth_path(&memory_dimensions, &final_tree);
     verify_stark::deferral::DeferralMerkleProofs {
-        initial_merkle_proof: finalize_deferral_path(&initial_path, 0),
-        final_merkle_proof: finalize_deferral_path(&final_path, 0),
+        initial_merkle_proof: initial_path.to_vec(),
+        final_merkle_proof: extract_deferral_auth_path(&memory_dimensions, &final_tree),
     }
 }
 

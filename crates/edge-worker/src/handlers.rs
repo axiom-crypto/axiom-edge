@@ -1735,15 +1735,8 @@ async fn drive_stark_deferral_merge_and_post(
 ///   from manager tree-shape state). Mutated locally on this worker by
 ///   `prove_mixed`/`wrap_proof`; only the initial value crosses the wire.
 ///
-/// The merged proof's `deferral_merkle_proofs` is now computed
-/// here: the manager-forwarded final-side path (`tail.final_merkle_path_bytes`)
-/// is decoded, the initial-side path is rebuilt locally from the exe
-/// (`crate::deferral_merkle::build_initial_memory_tree`), both are
-/// finalized with `depth` from `DeferralPvs[DEF_PVS_AIR_ID]` of the
-/// merged inner proof, and the `DeferralMerkleProofs` returned alongside
-/// the merged `ProofWithPublicValue` so root prove can attach them to
-/// its `VmStarkProof`. The feature-gated deferral integration test covers the
-/// full end-to-end verification with real keygen and a real proof round-trip.
+/// Finalize the cached initial path and the manager-provided final path
+/// with the depth from the merged proof.
 #[cfg(not(feature = "mock-provers"))]
 fn run_deferral_tail_merge(
     proof_uuid: &str,
@@ -1834,11 +1827,6 @@ fn run_deferral_tail_merge(
         ),
     }
 
-    // The exe only seeds the initial memory tree below.
-    let exe = artifact_store
-        .vmexe(&context.program)
-        .ok_or_else(|| eyre::eyre!("vmexe for {} not loaded on this worker", context.program))?;
-
     // Reconstruct the VM-tree's final stark proof from the worker's
     // bincode-encoded `ProofWithPublicValue`. `deferral_merkle_proofs`
     // is finalized after `wrap_proof` (we need `depth` from
@@ -1882,24 +1870,7 @@ fn run_deferral_tail_merge(
             )
         })?;
 
-    // Recompute the INITIAL-side depth-independent path locally
-    // from the exe (the initial memory tree is free and deterministic from
-    // the exe). The initial memory image is fully
-    // determined by `exe.init_memory`, so no executor state is needed.
-    // `vm_config.as_ref()` returns `&SystemConfig` (the SDK's
-    // `VmConfig: AsRef<SystemConfig>` impl), matching what
-    // `RootProverInstance::new` uses to read `memory_dimensions`.
-    let system_config = deferral_artifacts
-        .cached_pk
-        .app_pk
-        .app_vm_pk
-        .vm_config
-        .as_ref();
-    let memory_dimensions = system_config.memory_config.memory_dimensions();
-    let initial_tree =
-        crate::deferral_merkle::build_initial_memory_tree(exe.as_ref(), system_config);
-    let initial_depth_indep_path =
-        crate::deferral_merkle::extract_deferral_auth_path(&memory_dimensions, &initial_tree);
+    let initial_path = edge_artifacts.initial_deferral_path(&context.program)?;
 
     // Translate the manager-supplied wire metadata into the SDK type.
     let mut metadata = SdkInternalLayerMetadata {
@@ -2000,8 +1971,7 @@ fn run_deferral_tail_merge(
 
     let final_merkle_proof =
         crate::deferral_merkle::finalize_deferral_path(&final_depth_indep_path, depth);
-    let initial_merkle_proof =
-        crate::deferral_merkle::finalize_deferral_path(&initial_depth_indep_path, depth);
+    let initial_merkle_proof = crate::deferral_merkle::finalize_deferral_path(initial_path, depth);
     let deferral_merkle_proofs = DeferralMerkleProofs {
         initial_merkle_proof,
         final_merkle_proof,
@@ -2021,7 +1991,7 @@ fn run_deferral_tail_merge(
         metadata.internal_node_idx,
         proofs_type_label,
         depth,
-        memory_dimensions.overall_height(),
+        initial_path.len(),
     );
 
     // Re-encode the merged inner proof as a `ProofWithPublicValue` so the
