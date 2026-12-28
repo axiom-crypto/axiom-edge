@@ -166,7 +166,8 @@ pub struct ProofState {
     #[serde(default)]
     pub evm_proof: Option<EvmProofState>,
 
-    /// Timestamp for cleanup
+    /// Time of the last accepted result, or of the later switch to `Failing`
+    /// or `Completed`. The drain TTL and eviction count from it.
     pub last_updated: DateTime<Utc>,
 
     /// Completion notifier (kept private — accessed only via accessor methods).
@@ -317,6 +318,7 @@ impl ProofState {
             step: "timeout".to_string(),
             error: reason.clone(),
         };
+        self.last_updated = Utc::now();
         self.last_error_result = Some(error);
         self.status = ProofStatus::Failing(reason);
         self.notify_completion();
@@ -334,6 +336,7 @@ impl ProofState {
             step: "failing".to_string(),
             error: reason.clone(),
         };
+        self.last_updated = Utc::now();
         self.last_error_result = Some(error);
         self.status = ProofStatus::Failing(reason);
         self.notify_completion();

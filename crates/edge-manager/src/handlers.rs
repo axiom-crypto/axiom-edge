@@ -1464,9 +1464,24 @@ struct CompletedProofMeta {
     proving_cycles: Option<u64>,
 }
 
+/// Finalize a sealed proof and free the deployment for the next one.
+///
+/// Runs in its own task: a client that disconnects drops its handler's future,
+/// and stopping halfway would leave a terminal proof holding the scheduler.
+async fn finalize_proof(state: &Arc<AppState>, proof_uuid: &str) {
+    let task = tokio::spawn({
+        let state = state.clone();
+        let proof_uuid = proof_uuid.to_string();
+        async move { run_finalize_proof(&state, &proof_uuid).await }
+    });
+    if let Err(e) = task.await {
+        error!("Finalizing proof {proof_uuid} failed: {e}");
+    }
+}
+
 /// Persist a sealed proof, then publish `Completed`; persistence failures
 /// publish `Failed`. Failed and canceled proofs skip final-proof persistence.
-async fn finalize_proof(state: &Arc<AppState>, proof_uuid: &str) {
+async fn run_finalize_proof(state: &Arc<AppState>, proof_uuid: &str) {
     // Drop any retained staged bytes for this proof (a deferral proof
     // that terminated before its final-internal JIT dispatch would otherwise
     // leak its retained `DeferralInput`). No-op once the JIT push has freed it.
@@ -2002,11 +2017,7 @@ async fn send_work_with_retry(state: &Arc<AppState>, work: AssignedWork, max_ret
             // per-proof lock (holding a `Ref` across `.await` is unsound).
             let ps = state.proof_states.get(&work.proof_uuid).map(|s| s.clone());
             if let Some(ps) = ps {
-                let mut guard = ps.lock().await;
-                if matches!(guard.status, ProofStatus::InProgress) {
-                    guard.status = ProofStatus::Failing(reason);
-                    guard.notify_completion();
-                }
+                ps.lock().await.mark_failing(reason);
             }
             try_finalize_failing_proof(state, &work.proof_uuid).await;
             return;
@@ -2375,5 +2386,80 @@ mod tests {
             proof_state.lock().await.status,
             ProofStatus::Failed(ref reason) if reason.contains("persist final proof")
         ));
+    }
+
+    #[tokio::test]
+    async fn finalize_completes_after_caller_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let proof_uuid = "client-disconnected";
+        let state = test_state(dir.path().to_path_buf());
+        state.state_store.init_proof(proof_uuid, vec![], 0);
+        let proof_state = Arc::new(Mutex::new(ready_evm_proof_state(
+            proof_uuid,
+            b"proof".to_vec(),
+        )));
+        state
+            .proof_states
+            .insert(proof_uuid.to_string(), proof_state.clone());
+
+        // Holding the proof lock blocks finalization until its caller is gone.
+        let guard = proof_state.lock().await;
+        let caller = finalize_proof(&state, proof_uuid);
+        tokio::time::timeout(std::time::Duration::from_millis(50), caller)
+            .await
+            .expect_err("finalization must wait for the proof lock");
+        drop(guard);
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while state.state_store.has_any_proofs() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the deployment must accept the next proof");
+    }
+
+    #[tokio::test]
+    async fn timed_out_proof_waits_for_busy_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let proof_uuid = "timed-out";
+        let state = test_state(dir.path().to_path_buf());
+        let worker = RegisteredWorker {
+            worker_url: "http://worker-0:8001".to_string(),
+            last_seen: chrono::Utc::now(),
+            worker_role: Default::default(),
+        };
+        state
+            .state_store
+            .init_proof(proof_uuid, vec![(0, worker)], 0);
+        let context = ProofContext::new(
+            proof_uuid.to_string(),
+            ProgramRef::new("test-program", 1),
+            Default::default(),
+        );
+        let mut proof_state = ProofState::new(context, 1_000_000, 1, 4, 3, 300);
+        // The last result is older than both the timeout and the drain TTL.
+        let last_result = chrono::Utc::now() - chrono::Duration::hours(1);
+        proof_state.proof_start_time = last_result;
+        proof_state.last_updated = last_result;
+        let proof_state = Arc::new(Mutex::new(proof_state));
+        state
+            .proof_states
+            .insert(proof_uuid.to_string(), proof_state.clone());
+
+        scan_and_timeout_proofs(state.clone()).await;
+        assert!(matches!(
+            proof_state.lock().await.status,
+            ProofStatus::Failing(_)
+        ));
+        assert!(state.state_store.has_proof(proof_uuid));
+
+        state.state_store.release_worker(proof_uuid, 0).await;
+        scan_and_timeout_proofs(state.clone()).await;
+        assert!(matches!(
+            proof_state.lock().await.status,
+            ProofStatus::Failed(_)
+        ));
+        assert!(!state.state_store.has_any_proofs());
     }
 }
