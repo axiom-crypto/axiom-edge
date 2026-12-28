@@ -1226,10 +1226,10 @@ pub async fn proof_result(State(state): State<Arc<AppState>>, body: Bytes) -> im
     };
 
     // Process result and classify whether it was fresh, duplicate, or late.
-    let outcome = {
+    let (outcome, is_failing) = {
         let mut guard = proof_state.lock().await;
         match guard.handle_proof_result_with_envelope_outcome(payload.result) {
-            Ok(outcome) => outcome,
+            Ok(outcome) => (outcome, matches!(guard.status, ProofStatus::Failing(_))),
             Err(e) => {
                 error!("Failed to handle proof result: {}", e);
                 return (
@@ -1289,6 +1289,14 @@ pub async fn proof_result(State(state): State<Arc<AppState>>, body: Bytes) -> im
         result.kind()
     );
 
+    // The final artifact seals the proof, and the watchdog skips sealed proofs.
+    // So this must not await anything before finalizing: if the client
+    // disconnected there, nothing else would finish the proof. `Failing` proofs
+    // wait for their workers to drain instead.
+    if sealed_for_results && !is_failing {
+        finalize_proof(&state, &proof_uuid).await;
+    }
+
     // Handle ExecuteE2 result specially to set num_segments before scheduling more work.
     if let ProofResult::ExecuteE2(ref e2_result) = result {
         let num_segments = e2_result.state.num_segments;
@@ -1333,21 +1341,6 @@ pub async fn proof_result(State(state): State<Arc<AppState>>, body: Bytes) -> im
             tokio::spawn(async move {
                 send_work_with_retry(&state_clone, work, 3).await;
             });
-        }
-    }
-
-    // A final artifact seals result accumulation before persistence. Failed
-    // and canceled proofs are also sealed; Failing waits for worker drain.
-    if sealed_for_results {
-        let is_failing = {
-            let ps = state.proof_states.get(&proof_uuid).map(|s| s.clone());
-            match ps {
-                Some(ps) => matches!(ps.lock().await.status, ProofStatus::Failing(_)),
-                None => false,
-            }
-        };
-        if !is_failing {
-            finalize_proof(&state, &proof_uuid).await;
         }
     }
 
