@@ -1990,13 +1990,10 @@ async fn send_work_with_retry(state: &Arc<AppState>, work: AssignedWork, max_ret
             );
             error!("{reason}; marking proof {} as failing", work.proof_uuid);
 
-            // The assigned worker never received the work, so it isn't doing
-            // anything for us: free its scheduler slot so drain progress
-            // doesn't wait on a result that will never arrive.
-            state
-                .state_store
-                .release_worker(&work.proof_uuid, work.worker_id)
-                .await;
+            // The assigned worker never received the work: free its scheduler
+            // slot so drain progress doesn't wait on a result that will never
+            // arrive.
+            state.state_store.release_undelivered(&work).await;
 
             // Bind the Arc out of the DashMap ref before awaiting the
             // per-proof lock (holding a `Ref` across `.await` is unsound).

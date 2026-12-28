@@ -77,6 +77,16 @@ struct EdgeWorkerState {
     completed_segments: HashSet<usize>,
 }
 
+impl EdgeWorkerState {
+    /// Free the slot held by one piece of `step` work.
+    fn release_slot(&mut self, step: Step) {
+        self.active_proof_count = self.active_proof_count.saturating_sub(1);
+        if let Some(pos) = self.active_proofs.iter().position(|p| p.step == step) {
+            self.active_proofs.remove(pos);
+        }
+    }
+}
+
 /// Per-proof Edge state tracking workers and pending work.
 struct EdgeProofState {
     workers: Vec<EdgeWorkerState>,
@@ -369,10 +379,7 @@ impl EdgeProofState {
             if !all_complete {
                 return Ok(false);
             }
-            worker.active_proof_count = worker.active_proof_count.saturating_sub(1);
-            worker
-                .active_proofs
-                .retain(|p| p.step != Step::ShardedAppProve);
+            worker.release_slot(Step::ShardedAppProve);
             info!(
                 "Worker {} completed all {} segments for proof {}",
                 worker_id,
@@ -415,16 +422,56 @@ impl EdgeProofState {
             }
         };
 
-        worker.active_proof_count = worker.active_proof_count.saturating_sub(1);
-
-        if let Some(pos) = worker
-            .active_proofs
-            .iter()
-            .position(|p| p.step == completed_step)
-        {
-            worker.active_proofs.remove(pos);
-        }
+        worker.release_slot(completed_step);
         Ok(true)
+    }
+
+    /// Record the segment count and free the `ShardedAppProve` slot of every
+    /// worker that is already done. Returns `true` when a slot was freed.
+    fn record_num_segments(&mut self, proof_uuid: &str, num_segments: usize) -> bool {
+        self.num_segments = Some(num_segments);
+
+        info!(
+            "set_num_segments for {}: num_segments={}, num_workers={}",
+            proof_uuid, num_segments, self.num_workers
+        );
+
+        // Check if any workers can now have their ShardedAppProve marked as complete
+        // This is important for workers that have no assigned segments (num_segments < num_workers)
+        // or workers that have already completed all their segments
+        let num_workers = self.num_workers;
+        let mut freed_a_slot = false;
+        for worker in &mut self.workers {
+            if worker.active_proof_count > 0 {
+                // Check if this worker has any segments assigned
+                // Using the same calculation as worker_completed_all_segments
+                let expected_count = if worker.id < num_segments {
+                    (num_segments - worker.id).div_ceil(num_workers)
+                } else {
+                    0
+                };
+
+                // If no segments assigned, or all segments completed, mark as done
+                let all_complete = expected_count == 0
+                    || Self::worker_completed_all_segments(
+                        worker.id,
+                        &worker.completed_segments,
+                        num_workers,
+                        Some(num_segments),
+                    );
+                if all_complete {
+                    info!(
+                        "set_num_segments: Worker {} completed (expected={}, completed={})",
+                        worker.id,
+                        expected_count,
+                        worker.completed_segments.len()
+                    );
+                    worker.release_slot(Step::ShardedAppProve);
+                    freed_a_slot = true;
+                }
+            }
+        }
+        freed_a_slot
     }
 
     /// Process worker completion and attempt to dequeue pending work.
@@ -614,53 +661,7 @@ impl EdgeStateStore {
             entry.value().clone()
         };
         let mut guard = state.lock().await;
-        guard.num_segments = Some(num_segments);
-
-        info!(
-            "set_num_segments for {}: num_segments={}, num_workers={}",
-            proof_uuid, num_segments, guard.num_workers
-        );
-
-        // Check if any workers can now have their ShardedAppProve marked as complete
-        // This is important for workers that have no assigned segments (num_segments < num_workers)
-        // or workers that have already completed all their segments
-        let num_workers = guard.num_workers;
-        let mut freed_a_slot = false;
-        for worker in &mut guard.workers {
-            if worker.active_proof_count > 0 {
-                // Check if this worker has any segments assigned
-                // Using the same calculation as worker_completed_all_segments
-                let expected_count = if worker.id < num_segments {
-                    (num_segments - worker.id).div_ceil(num_workers)
-                } else {
-                    0
-                };
-
-                // If no segments assigned, or all segments completed, mark as done
-                let all_complete = expected_count == 0
-                    || EdgeProofState::worker_completed_all_segments(
-                        worker.id,
-                        &worker.completed_segments,
-                        num_workers,
-                        Some(num_segments),
-                    );
-                if all_complete {
-                    info!(
-                        "set_num_segments: Worker {} completed (expected={}, completed={})",
-                        worker.id,
-                        expected_count,
-                        worker.completed_segments.len()
-                    );
-                    worker.active_proof_count = worker.active_proof_count.saturating_sub(1);
-                    worker
-                        .active_proofs
-                        .retain(|p| p.step != Step::ShardedAppProve);
-                    freed_a_slot = true;
-                }
-            }
-        }
-
-        if !freed_a_slot {
+        if !guard.record_num_segments(proof_uuid, num_segments) {
             return Ok(Vec::new());
         }
         guard.drain_pending(proof_uuid)
@@ -724,8 +725,28 @@ impl EdgeStateStore {
             entry.value().clone()
         };
         let mut guard = state.lock().await;
-        guard.apply_completion(proof_uuid, worker_id, result)?;
+        if let ProofResult::ExecuteE2(e2) = result {
+            // Until the count is known, no app worker counts as finished.
+            guard.record_num_segments(proof_uuid, e2.state.num_segments);
+        } else {
+            guard.apply_completion(proof_uuid, worker_id, result)?;
+        }
         Ok(())
+    }
+
+    /// Free the slot of work that never reached its worker. The worker's other
+    /// slots stay busy, because it may still be proving for them.
+    pub async fn release_undelivered(&self, work: &AssignedWork) {
+        let state = {
+            let Some(entry) = self.proofs.get(&work.proof_uuid) else {
+                return;
+            };
+            entry.value().clone()
+        };
+        let mut guard = state.lock().await;
+        if let Some(worker) = guard.workers.iter_mut().find(|w| w.id == work.worker_id) {
+            worker.release_slot(work.step);
+        }
     }
 
     /// Check if a proof exists.
@@ -1366,6 +1387,76 @@ mod tests {
         assert!(store.is_fully_drained("p1").await);
         let debug = store.proof_debug_state("p1").await.unwrap();
         assert_eq!(debug.workers[0].active_proof_count, 0);
+        assert!(
+            !debug.pending_work_empty,
+            "pending work must not dispatch during drain"
+        );
+    }
+
+    /// A worker that rejects one leaf may still be proving another. Releasing
+    /// the undelivered one must not make the proof look drained.
+    #[tokio::test]
+    async fn test_release_undelivered_keeps_other_slots_busy() {
+        let store = EdgeStateStore::new(2);
+        store.init_proof("p1", make_test_workers(1), 48);
+        store.set_num_segments("p1", 0).await.unwrap();
+
+        let running = store
+            .enqueue_or_assign("p1", make_leaf_envelope("p1", 0, 3), Step::LeafProve)
+            .await
+            .unwrap();
+        assert!(running.is_some(), "first leaf dispatches");
+        let undelivered = store
+            .enqueue_or_assign("p1", make_leaf_envelope("p1", 4, 7), Step::LeafProve)
+            .await
+            .unwrap()
+            .expect("second leaf packs onto the same worker");
+
+        store.release_undelivered(&undelivered).await;
+
+        assert!(!store.is_fully_drained("p1").await);
+        let debug = store.proof_debug_state("p1").await.unwrap();
+        assert_eq!(debug.workers[0].active_proof_count, 1);
+        assert_eq!(debug.workers[0].active_steps.len(), 1);
+    }
+
+    /// App results can arrive before `ExecuteE2`. If the proof is failing by
+    /// then, the late segment count must still free the finished workers, and
+    /// must not start the queued leaf.
+    #[tokio::test]
+    async fn test_worker_drained_counts_segments_reported_before_execute_e2() {
+        let store = EdgeStateStore::new(2);
+        store.init_proof("p1", make_test_workers(2), 48);
+        let queued = store
+            .enqueue_or_assign("p1", make_leaf_envelope("p1", 0, 3), Step::LeafProve)
+            .await
+            .unwrap();
+        assert!(queued.is_none(), "leaf queues behind the app proofs");
+        for segment_idx in 0..4 {
+            store
+                .worker_drained("p1", segment_idx % 2, &make_app_result("p1", segment_idx))
+                .await
+                .unwrap();
+        }
+        assert!(!store.is_fully_drained("p1").await);
+
+        let execute_e2 = ProofResult::ExecuteE2(protocol::ExecuteE2Result {
+            context: ProofContext::new(
+                "p1".to_string(),
+                protocol::ProgramRef::new("test-program", 1),
+                Default::default(),
+            ),
+            state: protocol::ExecuteE2State {
+                num_segments: 4,
+                segments: Vec::new(),
+                cost: 0,
+                execute_time_ms: 0,
+            },
+        });
+        store.worker_drained("p1", 0, &execute_e2).await.unwrap();
+
+        assert!(store.is_fully_drained("p1").await);
+        let debug = store.proof_debug_state("p1").await.unwrap();
         assert!(
             !debug.pending_work_empty,
             "pending work must not dispatch during drain"
