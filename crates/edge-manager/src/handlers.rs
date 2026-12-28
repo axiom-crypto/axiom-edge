@@ -1672,14 +1672,14 @@ async fn try_finalize_failing_proof(state: &Arc<AppState>, proof_uuid: &str) {
         );
     }
 
-    // Transition Failing -> Failed.
+    // Several callers can see the proof drained at once. Only the one that
+    // makes the transition finalizes it.
     let ps = state.proof_states.get(proof_uuid).map(|s| s.clone());
-    if let Some(ps) = ps {
-        let mut guard = ps.lock().await;
-        guard.transition_failing_to_failed();
+    let Some(ps) = ps else { return };
+    let transitioned = ps.lock().await.transition_failing_to_failed();
+    if transitioned {
+        finalize_proof(state, proof_uuid).await;
     }
-
-    finalize_proof(state, proof_uuid).await;
 }
 
 /// How often the timeout watchdog wakes to scan for stuck proofs.
