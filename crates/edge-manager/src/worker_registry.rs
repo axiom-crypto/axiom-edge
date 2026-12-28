@@ -39,6 +39,8 @@ pub struct EdgeWorkerRegistry {
     expected_provers: ProversConfig,
     workers: DashMap<usize, RegisteredWorker>,
     url_to_id: DashMap<String, usize>,
+    /// `instance_id` last reported by each worker, keyed by worker ID.
+    instance_ids: DashMap<usize, String>,
 }
 
 impl EdgeWorkerRegistry {
@@ -49,6 +51,7 @@ impl EdgeWorkerRegistry {
             expected_provers,
             workers: DashMap::new(),
             url_to_id: DashMap::new(),
+            instance_ids: DashMap::new(),
         }
     }
 
@@ -178,6 +181,14 @@ impl EdgeWorkerRegistry {
         debug!("Registered new worker {} at {}", worker_id, worker_url);
 
         Ok(worker_id)
+    }
+
+    /// Record the process registered as `worker_id`. Returns `true` if it
+    /// replaced a different process, i.e. the worker restarted.
+    pub fn record_instance(&self, worker_id: usize, instance_id: &str) -> bool {
+        self.instance_ids
+            .insert(worker_id, instance_id.to_string())
+            .is_some_and(|previous| previous != instance_id)
     }
 
     /// Get all registered workers.

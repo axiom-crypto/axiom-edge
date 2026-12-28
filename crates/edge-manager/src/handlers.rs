@@ -486,10 +486,19 @@ pub async fn register_worker(
         provers_config,
         req.worker_role,
     ) {
-        Ok(worker_id) => (
-            StatusCode::OK,
-            Json(serde_json::json!({"status": "ok", "worker_id": worker_id})),
-        ),
+        Ok(worker_id) => {
+            let restarted = req
+                .instance_id
+                .is_some_and(|id| state.worker_registry.record_instance(worker_id, &id));
+            if restarted {
+                warn!("Worker {worker_id} restarted");
+                fail_proofs_on_restarted_worker(&state, worker_id).await;
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({"status": "ok", "worker_id": worker_id})),
+            )
+        }
         Err(e) => {
             error!("Failed to register worker: {}", e);
             (
@@ -497,6 +506,28 @@ pub async fn register_worker(
                 Json(serde_json::json!({"error": e.to_string()})),
             )
         }
+    }
+}
+
+/// Fail every proof that was waiting on work the restarted worker lost.
+/// Proofs with no outstanding work on that worker are unaffected.
+async fn fail_proofs_on_restarted_worker(state: &Arc<AppState>, worker_id: usize) {
+    for proof_uuid in state.state_store.proof_uuids() {
+        if !state
+            .state_store
+            .release_worker(&proof_uuid, worker_id)
+            .await
+        {
+            continue;
+        }
+        let reason = format!("Worker {worker_id} restarted with unfinished work");
+        error!("{reason}; marking proof {proof_uuid} as failing");
+
+        let proof_state = state.proof_states.get(&proof_uuid).map(|s| s.clone());
+        if let Some(proof_state) = proof_state {
+            proof_state.lock().await.mark_failing(reason);
+        }
+        try_finalize_failing_proof(state, &proof_uuid).await;
     }
 }
 
@@ -2204,6 +2235,88 @@ mod tests {
             sub_metrics: Default::default(),
         });
         state
+    }
+
+    async fn register_instance(state: &Arc<AppState>, instance_id: &str) {
+        let req = RegisterWorkerRequest {
+            worker_url: "http://worker-0:8001".to_string(),
+            worker_id: 0,
+            max_app_provers: 1,
+            max_leaf_provers: 1,
+            max_internal_provers: 1,
+            loaded_programs: Vec::new(),
+            worker_role: Default::default(),
+            instance_id: Some(instance_id.to_string()),
+        };
+        let resp = register_worker(State(state.clone()), Json(req))
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// State with worker 0 registered as instance `a` and busy with an
+    /// in-progress proof.
+    async fn state_with_busy_worker(dir: PathBuf, proof_uuid: &str) -> Arc<AppState> {
+        let mut state = test_state(dir.clone());
+        Arc::get_mut(&mut state).unwrap().config.metrics.output_dir = dir;
+        register_instance(&state, "a").await;
+
+        let workers = state.worker_registry.ready_workers().unwrap();
+        state.state_store.init_proof(proof_uuid, workers, 0);
+        let context = ProofContext::new(
+            proof_uuid.to_string(),
+            ProgramRef::new("test-program", 1),
+            Default::default(),
+        );
+        let proof_state = ProofState::new(context, 1_000_000, 1, 4, 3, 300);
+        state
+            .proof_states
+            .insert(proof_uuid.to_string(), Arc::new(Mutex::new(proof_state)));
+        state
+    }
+
+    async fn proof_status(state: &AppState, proof_uuid: &str) -> ProofStatus {
+        let proof_state = state.proof_states.get(proof_uuid).unwrap().clone();
+        let status = proof_state.lock().await.status.clone();
+        status
+    }
+
+    #[tokio::test]
+    async fn worker_heartbeat_keeps_proof_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_busy_worker(dir.path().to_path_buf(), "p1").await;
+
+        register_instance(&state, "a").await;
+
+        assert_eq!(proof_status(&state, "p1").await, ProofStatus::InProgress);
+        assert!(!state.state_store.is_fully_drained("p1").await);
+    }
+
+    #[tokio::test]
+    async fn worker_restart_with_outstanding_work_fails_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_busy_worker(dir.path().to_path_buf(), "p1").await;
+
+        register_instance(&state, "b").await;
+
+        assert_eq!(
+            proof_status(&state, "p1").await,
+            ProofStatus::Failed("Worker 0 restarted with unfinished work".to_string())
+        );
+        // The deployment can accept the next proof.
+        assert!(!state.state_store.has_any_proofs());
+    }
+
+    #[tokio::test]
+    async fn worker_restart_while_idle_keeps_proof_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_busy_worker(dir.path().to_path_buf(), "p1").await;
+        state.state_store.release_worker("p1", 0).await;
+
+        register_instance(&state, "b").await;
+
+        assert_eq!(proof_status(&state, "p1").await, ProofStatus::InProgress);
+        assert!(state.state_store.has_proof("p1"));
     }
 
     #[test]

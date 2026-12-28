@@ -223,6 +223,11 @@ pub struct RegisterWorkerRequest {
     /// the role here but does **not** gate or enforce on it yet.
     #[serde(default)]
     pub worker_role: WorkerRole,
+    /// Random ID of the worker process, constant for its lifetime. A new value
+    /// for a known `worker_id` means the worker restarted and lost its
+    /// in-flight work. Restarts go undetected when absent.
+    #[serde(default)]
+    pub instance_id: Option<String>,
 }
 
 /// Response shape for `GET /loadout`. Returns the manager's canonical
@@ -650,6 +655,7 @@ mod tests {
             max_internal_provers: 1,
             loaded_programs: Vec::new(),
             worker_role: WorkerRole::EvmDedicated,
+            instance_id: None,
         };
 
         let encoded = serde_json::to_value(&request).unwrap();

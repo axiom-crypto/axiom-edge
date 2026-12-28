@@ -146,6 +146,7 @@ Register a worker with the manager. Workers call this on startup and periodicall
 | `max_internal_provers` | usize | Yes | Concurrent internal proofs this worker can run. |
 | `worker_role` | string: `"full"` (default), `"stark_only"`, or `"evm_dedicated"` | No | Deployment role. `full` runs every step; `stark_only` runs app/leaf/internal but no EVM step; `evm_dedicated` runs **only** the dispatched EVM step (must report zero app/leaf/internal capacity). Only the dedicated-halo2 deployment mode uses non-default roles. |
 | `loaded_programs` | array of `{name, version}` | No | Programs this worker has loaded vmexes for. The manager compares this against its own `EDGE_PROGRAMS` loadout and **rejects registration on mismatch** (both sides parse the same env value, so a mismatch signals a misconfigured container). |
+| `instance_id` | string | No | Random ID of the worker process, constant for its lifetime. When it changes for a known `worker_id`, the manager treats the worker as restarted and fails the active proof if that worker had unfinished work. Restarts go undetected when omitted. |
 
 **Response:**
 

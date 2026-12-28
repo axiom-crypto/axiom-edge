@@ -1,11 +1,16 @@
 //! HTTP client for sending proof results back to the manager.
 
 use eyre::Result;
+use once_cell::sync::Lazy;
 use reqwest::Client;
 use std::time::Duration;
 use tracing::{error, info, instrument, warn};
 
 use protocol::{MessageEnvelope, ProgramRef, ProofResult, ResultPayload};
+
+/// Identifies this worker process to the manager, which treats a change as a
+/// restart.
+static INSTANCE_ID: Lazy<String> = Lazy::new(|| uuid::Uuid::new_v4().to_string());
 
 /// Client for submitting proof results to the manager.
 pub struct ResultClient {
@@ -160,6 +165,7 @@ impl ResultClient {
             max_internal_provers,
             loaded_programs,
             worker_role,
+            instance_id: Some(INSTANCE_ID.clone()),
         };
 
         let response = self

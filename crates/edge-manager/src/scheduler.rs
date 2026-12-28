@@ -738,22 +738,30 @@ impl EdgeStateStore {
         !self.proofs.is_empty()
     }
 
-    /// Release a specific worker's scheduler-side busy slot for a proof.
-    /// Used when the partial-dispatch path detects a worker never received
-    /// `/sharded_app_prove` — that worker isn't actually doing anything for
-    /// us, so it shouldn't count against drain progress.
-    pub async fn release_worker(&self, proof_uuid: &str, worker_id: usize) {
+    /// UUIDs of all proofs with scheduler state.
+    pub fn proof_uuids(&self) -> Vec<String> {
+        self.proofs.iter().map(|e| e.key().clone()).collect()
+    }
+
+    /// Release all of a worker's scheduler-side busy slots for a proof.
+    /// Used when the worker never received its work or restarted and lost it:
+    /// it isn't actually doing anything for us, so it shouldn't count against
+    /// drain progress. Returns whether the worker had any busy slots.
+    pub async fn release_worker(&self, proof_uuid: &str, worker_id: usize) -> bool {
         let state = {
             let Some(entry) = self.proofs.get(proof_uuid) else {
-                return;
+                return false;
             };
             entry.value().clone()
         };
         let mut guard = state.lock().await;
-        if let Some(worker) = guard.workers.iter_mut().find(|w| w.id == worker_id) {
-            worker.active_proof_count = 0;
-            worker.active_proofs.clear();
-        }
+        let Some(worker) = guard.workers.iter_mut().find(|w| w.id == worker_id) else {
+            return false;
+        };
+        let was_busy = worker.active_proof_count > 0;
+        worker.active_proof_count = 0;
+        worker.active_proofs.clear();
+        was_busy
     }
 
     /// Whether every worker for this proof has drained (active_proof_count == 0).

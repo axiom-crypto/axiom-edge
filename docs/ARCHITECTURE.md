@@ -109,6 +109,15 @@ Expected terminal failures:
 
 The configured proof timeout is enforced: a watchdog marks any proof exceeding `[proof] timeout_secs` as `failing` (then `failed`) and frees the scheduler slot.
 
+### Worker restart
+
+Each worker process sends a random `instance_id` with its registration, at startup and every 30 seconds. When a known worker registers with a new ID, the manager knows that the old process died and its in-flight work is lost:
+
+- If the worker had unfinished work for the active proof, the manager frees its scheduler slots and marks the proof `failing` immediately. The proof becomes `failed` once the other workers drain (about 90 seconds at most).
+- If it had none, the proof continues. It still fails if work is dispatched to the worker before it is ready again.
+
+Work is never retried or reassigned. The manager does not restart workers, and a busy one that dies and never registers again is only caught by the proof timeout.
+
 ### Worker prover-thread death
 
 A worker builds its leaf/internal provers once at startup, inside each prover thread. If construction fails (or a thread later dies), that thread exits and its slot stays un-initialized — the worker is **not** restarted in-process, and there is no manager→worker cancel channel. This is an availability concern only: a dead thread yields no result, never a wrong one. Containment is external:
