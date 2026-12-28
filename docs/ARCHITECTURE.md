@@ -117,3 +117,11 @@ A worker builds its leaf/internal provers once at startup, inside each prover th
 - `/readyz` reports the node not-ready while any prover is un-initialized, so a load balancer gating on readiness stops routing to it.
 
 Because recovery is not automatic, operators **must** alert on proof-failure rate and worker readiness, and restart a worker whose prover threads have died. Until then a node with a dead thread keeps failing each proof routed to it after the full timeout.
+
+### Fatal GPU errors
+
+A CUDA error can leave the process unable to prove again, so the worker reports the failed proof and then aborts. A supervisor must restart it. The generated Compose services use `restart: on-failure`; other deployments need an equivalent policy.
+
+- The manager releases a reported proof within about 90 seconds. If the worker dies before reporting, the proof fails at `[proof] timeout_secs`.
+- `/start_proof` waits about two minutes for every worker to become ready, then returns 503. A restarting worker can take longer than that.
+- An out-of-memory error from the GPU memory pool fails only the proof.

@@ -96,12 +96,14 @@ impl ResultClient {
 
         warn!("Submitting error for proof {proof_uuid}: {error_msg}");
         let submitted = self.submit_single_result(proof_uuid, error_result).await;
-        if is_cuda_error(error_msg) {
+        if is_fatal_gpu_error(error_msg) {
             if let Err(e) = submitted {
-                error!("Failed to report CUDA error for proof {proof_uuid}: {e}");
+                error!("Failed to report GPU error for proof {proof_uuid}: {e}");
             }
-            error!("Exiting after a CUDA error in proof {proof_uuid}");
-            std::process::exit(1);
+            error!("Aborting after a fatal GPU error in proof {proof_uuid}");
+            // `exit` would run the CUDA runtime's exit handlers while other
+            // prover threads may still be inside CUDA calls.
+            std::process::abort();
         }
         submitted
     }
@@ -187,17 +189,19 @@ impl ResultClient {
     }
 }
 
-/// Whether a prover error came from a CUDA call. `CudaError` names its code
-/// (`cudaErrorIllegalAddress`, ...) in both `Display` and `Debug`, so this
-/// matches returned errors and caught panics alike. The VPMM pool's own
-/// `OutOfMemory` carries no code: it leaves the pool consistent and fails
-/// only the proof.
-fn is_cuda_error(error_msg: &str) -> bool {
+/// Whether later proofs on this worker are likely to fail too. `CudaError`
+/// names its code (`cudaErrorIllegalAddress`, ...) in both `Display` and
+/// `Debug`, so this matches returned errors and caught panics alike.
+/// `LockError` means a panic poisoned the global GPU memory manager. The VPMM
+/// pool's own `OutOfMemory` leaves the pool consistent and fails only the proof.
+fn is_fatal_gpu_error(error_msg: &str) -> bool {
     error_msg
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .any(|word| {
-            word.strip_prefix("cudaError")
-                .is_some_and(|code| code.starts_with(|c: char| c.is_ascii_uppercase()))
+            word == "LockError"
+                || word
+                    .strip_prefix("cudaError")
+                    .is_some_and(|code| code.starts_with(|c: char| c.is_ascii_uppercase()))
         })
 }
 
@@ -260,20 +264,27 @@ mod tests {
     }
 
     #[test]
-    fn test_is_cuda_error() {
-        assert!(is_cuda_error(
+    fn test_is_fatal_gpu_error() {
+        assert!(is_fatal_gpu_error(
             "Consumer STARK prove failed for segment 3: stream_synchronize: \
              an illegal memory access was encountered (cudaErrorIllegalAddress)"
         ));
-        assert!(is_cuda_error(
+        assert!(is_fatal_gpu_error(
             "Prover panicked: GPU allocation failed: Cuda(CudaError { code: 2, \
              name: \"cudaErrorMemoryAllocation\", message: \"out of memory\" })"
         ));
-        assert!(!is_cuda_error(
+        assert!(is_fatal_gpu_error(
+            "Prover panicked: GPU allocation failed: LockError"
+        ));
+        assert!(!is_fatal_gpu_error(
             "Prover panicked: GPU allocation failed: \
              OutOfMemory { requested: 1073741824, available: 0 }"
         ));
-        assert!(!is_cuda_error("Leaf prove failed: verification failed"));
-        assert!(!is_cuda_error("vmexe for test_cudaErrorDemo not loaded"));
+        assert!(!is_fatal_gpu_error(
+            "Leaf prove failed: verification failed"
+        ));
+        assert!(!is_fatal_gpu_error(
+            "vmexe for test_cudaErrorDemo not loaded"
+        ));
     }
 }
