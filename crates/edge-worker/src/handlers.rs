@@ -68,9 +68,7 @@ pub struct HealthResponse {
     pub internal_workers_busy: usize,
     /// Total app jobs dispatched since process start.
     pub app_jobs_total: u64,
-    /// Total GPU prover swaps since process start. Used to decide whether
-    /// program-affinity dispatch is worth implementing — high swap rate
-    /// means a sticky dispatcher would eliminate avoidable GPU churn.
+    /// Total program switches in GPU provers since process start.
     pub app_swaps_total: u64,
 }
 
@@ -835,8 +833,7 @@ pub async fn handle_sharded_app_prove(
 
     // Check if any app worker is free. Workers are program-agnostic in
     // the swap design — whichever worker picks up the job will lazily
-    // load the right GPU prover for `req.program` (paying ~1 s if the
-    // worker was previously loaded for a different program).
+    // load `req.program` into its GPU prover.
     if !state.prover_pool.has_available_worker(JobType::ShardedApp) {
         warn!(
             "No available app workers for proof {} (program {})",

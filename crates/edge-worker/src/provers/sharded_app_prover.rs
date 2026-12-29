@@ -525,8 +525,7 @@ mod real_impl {
     /// then shared across all app worker threads via `Arc<>`.
     ///
     /// **No GPU state lives here** — the heavy GPU `ProverType` is held
-    /// separately by each worker thread inside an `Option<ProverType>`,
-    /// swapped on program change.
+    /// separately by each worker thread inside an `Option<ProverType>`.
     pub struct AppExecutionInstances {
         /// Cached VM config for computing user public values.
         pub vm_config: SdkVmConfig,
@@ -649,9 +648,9 @@ mod real_impl {
         }
     }
 
-    /// Build a GPU `ProverType` for `program`. Cheap (~1s, ~1.66 GB GPU
-    /// transfer). Held in `Option<ProverType>` on each app worker thread
-    /// and swapped out on program change.
+    /// Build a GPU `ProverType` with `program` loaded. Nearly all of its ~0.7 s
+    /// is the transfer of the ~1.5 GB proving key, so each app worker thread
+    /// keeps its prover and changes programs with [`switch_gpu_prover`].
     pub fn build_gpu_prover(
         program: &protocol::ProgramRef,
         app_pk: &Arc<sdk_v2::keygen::AppProvingKey<SdkVmConfig>>,
@@ -662,6 +661,24 @@ mod real_impl {
             new_local_prover::<RecursionEngine, _>(SdkVmBuilder {}, &app_pk.app_vm_pk, exe)?;
         info!(
             "build_gpu_prover[{program}] took {}ms",
+            start.elapsed().as_millis()
+        );
+        Ok(prover)
+    }
+
+    /// Replace the program loaded in `prover` and keep the VM with its proving
+    /// key, which depends only on the VM config that every program shares.
+    pub fn switch_gpu_prover(
+        prover: ProverType,
+        program: &protocol::ProgramRef,
+        exe: Arc<VmExeType>,
+    ) -> Result<ProverType> {
+        let start = Instant::now();
+        let vm = prover.vm;
+        let program_trace = vm.commit_program_on_device(&exe.program);
+        let prover = VmInstance::new(vm, exe, program_trace)?;
+        info!(
+            "switch_gpu_prover[{program}] took {}ms",
             start.elapsed().as_millis()
         );
         Ok(prover)
@@ -1660,7 +1677,7 @@ mod real_impl {
 
 #[cfg(not(feature = "mock-provers"))]
 pub use real_impl::{
-    build_gpu_prover, create_parallel_prove_jobs, prove_sharded_app_with_prover,
+    build_gpu_prover, create_parallel_prove_jobs, prove_sharded_app_with_prover, switch_gpu_prover,
     AppExecutionInstances, ParallelCoordinatorFn, ProverType, SegmentConsumerFn,
 };
 

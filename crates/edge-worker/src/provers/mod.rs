@@ -42,7 +42,7 @@ pub use internal_prover::prove_internal_with_prover;
 pub use leaf_prover::prove_leaf_with_prover;
 #[cfg(not(feature = "mock-provers"))]
 pub use sharded_app_prover::{
-    build_gpu_prover, create_parallel_prove_jobs, prove_sharded_app_with_prover,
+    build_gpu_prover, create_parallel_prove_jobs, prove_sharded_app_with_prover, switch_gpu_prover,
     AppExecutionInstances, ParallelCoordinatorFn, ProverType, SegmentConsumerFn,
 };
 
