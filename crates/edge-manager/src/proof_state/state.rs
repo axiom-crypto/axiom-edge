@@ -166,7 +166,8 @@ pub struct ProofState {
     #[serde(default)]
     pub evm_proof: Option<EvmProofState>,
 
-    /// Timestamp for cleanup
+    /// Time of the last accepted result, or of the later switch to `Failing`
+    /// or `Completed`. The drain TTL and eviction count from it.
     pub last_updated: DateTime<Utc>,
 
     /// Completion notifier (kept private — accessed only via accessor methods).
@@ -317,6 +318,7 @@ impl ProofState {
             step: "timeout".to_string(),
             error: reason.clone(),
         };
+        self.last_updated = Utc::now();
         self.last_error_result = Some(error);
         self.status = ProofStatus::Failing(reason);
         self.notify_completion();
@@ -334,6 +336,7 @@ impl ProofState {
             step: "failing".to_string(),
             error: reason.clone(),
         };
+        self.last_updated = Utc::now();
         self.last_error_result = Some(error);
         self.status = ProofStatus::Failing(reason);
         self.notify_completion();
@@ -341,12 +344,15 @@ impl ProofState {
 
     /// Transition from `Failing` to terminal `Failed`. Called by the
     /// drain orchestrator once all workers have reported completion (or
-    /// when the drain TTL has expired). No-op if not in `Failing`.
-    pub fn transition_failing_to_failed(&mut self) {
-        if let ProofStatus::Failing(reason) = &self.status {
-            self.status = ProofStatus::Failed(reason.clone());
-            // notify_completion was already called when entering Failing.
-        }
+    /// when the drain TTL has expired). No-op if not in `Failing`. Returns
+    /// whether this call made the transition.
+    pub fn transition_failing_to_failed(&mut self) -> bool {
+        let ProofStatus::Failing(reason) = &self.status else {
+            return false;
+        };
+        // notify_completion was already called when entering Failing.
+        self.status = ProofStatus::Failed(reason.clone());
+        true
     }
 
     /// Whether the proof has reached its final artifact.
@@ -653,15 +659,17 @@ mod tests {
         let mut state = ProofState::new(make_context(), 1_000_000, 4, 4, 3, 60);
         state.mark_failing("worker died".to_string());
         assert!(matches!(state.status, ProofStatus::Failing(_)));
-        state.transition_failing_to_failed();
+        assert!(state.transition_failing_to_failed());
         assert!(matches!(state.status, ProofStatus::Failed(ref m) if m == "worker died"));
+        // A second caller must not finalize the proof again.
+        assert!(!state.transition_failing_to_failed());
     }
 
     #[test]
     fn test_transition_failing_to_failed_noop_on_other_states() {
         let mut state = ProofState::new(make_context(), 1_000_000, 4, 4, 3, 60);
         state.status = ProofStatus::Completed;
-        state.transition_failing_to_failed();
+        assert!(!state.transition_failing_to_failed());
         // Should remain Completed.
         assert!(matches!(state.status, ProofStatus::Completed));
     }

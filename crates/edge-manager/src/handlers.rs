@@ -1334,6 +1334,17 @@ pub async fn proof_result(State(state): State<Arc<AppState>>, body: Bytes) -> im
                 send_work_with_retry(&state_clone, work, 3).await;
             });
         }
+    } else if let Err(e) = state
+        .state_store
+        .worker_drained(&proof_uuid, worker_id, &result)
+        .await
+    {
+        // The result that fails a proof frees its worker's slot too, but must
+        // not start new work.
+        warn!(
+            "Drain accounting failed for proof {} worker {}: {}",
+            proof_uuid, worker_id, e
+        );
     }
 
     // A final artifact seals result accumulation before persistence. Failed
@@ -1664,14 +1675,14 @@ async fn try_finalize_failing_proof(state: &Arc<AppState>, proof_uuid: &str) {
         );
     }
 
-    // Transition Failing -> Failed.
+    // Several callers can see the proof drained at once. Only the one that
+    // makes the transition finalizes it.
     let ps = state.proof_states.get(proof_uuid).map(|s| s.clone());
-    if let Some(ps) = ps {
-        let mut guard = ps.lock().await;
-        guard.transition_failing_to_failed();
+    let Some(ps) = ps else { return };
+    let transitioned = ps.lock().await.transition_failing_to_failed();
+    if transitioned {
+        finalize_proof(state, proof_uuid).await;
     }
-
-    finalize_proof(state, proof_uuid).await;
 }
 
 /// How often the timeout watchdog wakes to scan for stuck proofs.
@@ -2002,11 +2013,7 @@ async fn send_work_with_retry(state: &Arc<AppState>, work: AssignedWork, max_ret
             // per-proof lock (holding a `Ref` across `.await` is unsound).
             let ps = state.proof_states.get(&work.proof_uuid).map(|s| s.clone());
             if let Some(ps) = ps {
-                let mut guard = ps.lock().await;
-                if matches!(guard.status, ProofStatus::InProgress) {
-                    guard.status = ProofStatus::Failing(reason);
-                    guard.notify_completion();
-                }
+                ps.lock().await.mark_failing(reason);
             }
             try_finalize_failing_proof(state, &work.proof_uuid).await;
             return;
@@ -2375,5 +2382,102 @@ mod tests {
             proof_state.lock().await.status,
             ProofStatus::Failed(ref reason) if reason.contains("persist final proof")
         ));
+    }
+
+    #[tokio::test]
+    async fn worker_error_frees_its_own_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let proof_uuid = "worker-error";
+        let state = test_state(dir.path().to_path_buf());
+        let worker = RegisteredWorker {
+            worker_url: "http://worker-0:8001".to_string(),
+            last_seen: chrono::Utc::now(),
+            worker_role: Default::default(),
+        };
+        state
+            .state_store
+            .init_proof(proof_uuid, vec![(0, worker)], 0);
+        let context = ProofContext::new(
+            proof_uuid.to_string(),
+            ProgramRef::new("test-program", 1),
+            Default::default(),
+        );
+        let proof_state = Arc::new(Mutex::new(ProofState::new(
+            context.clone(),
+            1_000_000,
+            1,
+            4,
+            3,
+            300,
+        )));
+        state
+            .proof_states
+            .insert(proof_uuid.to_string(), proof_state.clone());
+
+        let payload = ResultPayload {
+            worker_id: 0,
+            proof_uuid: proof_uuid.to_string(),
+            result: MessageEnvelope::with_metadata(ProofResult::Error(protocol::ErrorResult {
+                context,
+                step: "app".to_string(),
+                error: "out of memory".to_string(),
+            })),
+        };
+        let body = Bytes::from(bincode::serialize(&payload).unwrap());
+        let resp = proof_result(State(state.clone()), body)
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // No other worker is busy, so the proof fails without a drain wait.
+        assert!(matches!(
+            proof_state.lock().await.status,
+            ProofStatus::Failed(_)
+        ));
+        assert!(!state.state_store.has_any_proofs());
+    }
+
+    #[tokio::test]
+    async fn timed_out_proof_waits_for_busy_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let proof_uuid = "timed-out";
+        let state = test_state(dir.path().to_path_buf());
+        let worker = RegisteredWorker {
+            worker_url: "http://worker-0:8001".to_string(),
+            last_seen: chrono::Utc::now(),
+            worker_role: Default::default(),
+        };
+        state
+            .state_store
+            .init_proof(proof_uuid, vec![(0, worker)], 0);
+        let context = ProofContext::new(
+            proof_uuid.to_string(),
+            ProgramRef::new("test-program", 1),
+            Default::default(),
+        );
+        let mut proof_state = ProofState::new(context, 1_000_000, 1, 4, 3, 300);
+        // The last result is older than both the timeout and the drain TTL.
+        let last_result = chrono::Utc::now() - chrono::Duration::hours(1);
+        proof_state.proof_start_time = last_result;
+        proof_state.last_updated = last_result;
+        let proof_state = Arc::new(Mutex::new(proof_state));
+        state
+            .proof_states
+            .insert(proof_uuid.to_string(), proof_state.clone());
+
+        scan_and_timeout_proofs(state.clone()).await;
+        assert!(matches!(
+            proof_state.lock().await.status,
+            ProofStatus::Failing(_)
+        ));
+        assert!(state.state_store.has_proof(proof_uuid));
+
+        state.state_store.release_worker(proof_uuid, 0).await;
+        scan_and_timeout_proofs(state.clone()).await;
+        assert!(matches!(
+            proof_state.lock().await.status,
+            ProofStatus::Failed(_)
+        ));
+        assert!(!state.state_store.has_any_proofs());
     }
 }

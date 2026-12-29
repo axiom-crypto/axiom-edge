@@ -107,7 +107,7 @@ Expected terminal failures:
 - cost or segment validation failure
 - caller cancellation
 
-The configured proof timeout is enforced: a watchdog marks any proof exceeding `[proof] timeout_secs` as `failing` (then `failed`) and frees the scheduler slot.
+The configured proof timeout is enforced: a watchdog marks any proof exceeding `[proof] timeout_secs` as `failing`. The proof becomes `failed` and frees the scheduler slot once its workers drain, or after about 90 seconds if a worker never reports back.
 
 ### Worker prover-thread death
 
