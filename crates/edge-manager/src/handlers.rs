@@ -1597,6 +1597,9 @@ async fn finalize_proof(state: &Arc<AppState>, proof_uuid: &str) {
             }
 
             guard.compact_completed_state();
+            // A client disconnect drops the caller but not this task, so the
+            // deployment is freed here.
+            state.state_store.remove_proof(&proof_uuid);
             let terminal_status_for_log = Some(guard.status.clone());
             (
                 persisted_proof_path,
@@ -1632,6 +1635,7 @@ async fn finalize_proof(state: &Arc<AppState>, proof_uuid: &str) {
         proof_uuid,
         terminal_status_for_log.unwrap_or(ProofStatus::Canceled)
     );
+    // Covers a missing proof state and a panic in the task above.
     state.state_store.remove_proof(proof_uuid);
 }
 
