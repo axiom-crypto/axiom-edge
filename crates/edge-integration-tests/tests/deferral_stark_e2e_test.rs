@@ -80,7 +80,8 @@ use verify_stark::{
 };
 
 use edge_worker::deferral_merkle::{
-    build_initial_memory_tree, extract_deferral_auth_path, finalize_deferral_path, DIGEST_SIZE,
+    build_initial_memory_tree, extract_deferral_auth_path, final_deferral_auth_path,
+    finalize_deferral_path, DIGEST_SIZE,
 };
 use edge_worker::openvm_config::create_edge_sdk_with_deferral;
 
@@ -404,8 +405,8 @@ fn deferral_stark_completion_persists_and_verifies() -> Result<()> {
 /// This complements the unit tests in `edge_worker::deferral_merkle` (which
 /// use synthetic memory): here we run a full deferral pipeline on a small
 /// program, capture the same memory snapshots openvm uses
-/// (`prover/stark.rs:84-152`), and assert that edge's
-/// `extract_deferral_auth_path` + `finalize_deferral_path` produce bytes
+/// (`prover/stark.rs:84-152`), and assert that edge's initial path and the
+/// final path it reads from the VM's own top tree finalize to bytes
 /// identical to `compute_deferral_merkle_proofs`. If the depth-independent
 /// extraction or the zero-pad finalization ever drifts from openvm — e.g.
 /// after an openvm bump that touches `MemoryDimensions` or the merkle leaf
@@ -486,14 +487,6 @@ fn deferral_merkle_paths_match_canonical_on_real_prover_state() -> Result<()> {
         depth,
     );
 
-    // Edge's merkle helpers on the SAME final tree.
-    let edge_final_indep = extract_deferral_auth_path(&memory_dimensions, &canonical_final_tree);
-    let edge_final = finalize_deferral_path(&edge_final_indep, depth);
-    assert_eq!(
-        edge_final, canonical.final_merkle_proof,
-        "edge's extract+finalize must equal canonical final_merkle_proof at depth {depth}",
-    );
-
     // Edge rebuilds the INITIAL tree from the exe (the production path on
     // the tail worker — see `handlers.rs::run_deferral_tail_merge`). Assert
     // that edge's rebuilt initial tree's path matches canonical too.
@@ -504,6 +497,22 @@ fn deferral_merkle_paths_match_canonical_on_real_prover_state() -> Result<()> {
         edge_initial, canonical.initial_merkle_proof,
         "edge's build_initial_memory_tree + extract+finalize must equal canonical \
          initial_merkle_proof at depth {depth}",
+    );
+
+    // The terminal worker never hashes the final memory: it combines the initial
+    // path with the top tree the VM keeps after proving the last segment.
+    let top_tree = prover
+        .app_prover
+        .instance()
+        .vm
+        .memory_top_tree()
+        .expect("top tree populated after prove");
+    let edge_final_indep =
+        final_deferral_auth_path(&memory_dimensions, &edge_initial_indep, top_tree);
+    let edge_final = finalize_deferral_path(&edge_final_indep, depth);
+    assert_eq!(
+        edge_final, canonical.final_merkle_proof,
+        "edge's final path must equal canonical final_merkle_proof at depth {depth}",
     );
 
     eprintln!(
