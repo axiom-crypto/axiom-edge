@@ -80,7 +80,7 @@ mod verify {
         let exe = artifacts
             .programs
             .get(&program)
-            .cloned()
+            .map(|loaded| loaded.exe.clone())
             .ok_or_else(|| color_eyre::eyre::eyre!("vmexe missing for {program}"))?;
 
         // A proof produced on a deferral deployment must be verified against

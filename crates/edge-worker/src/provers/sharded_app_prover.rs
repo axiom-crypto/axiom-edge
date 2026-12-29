@@ -323,11 +323,8 @@ mod real_impl {
         if !edge_artifacts.is_deferral_deployment() {
             return Ok(None);
         }
-        let exe = store
-            .vmexe(program)
-            .ok_or_else(|| eyre::eyre!("vmexe for {} not loaded on this worker", program))?;
         let proofs = crate::deferral_merkle::depth0_deferral_merkle_proofs(
-            exe.as_ref(),
+            edge_artifacts.initial_deferral_path(program)?,
             system_config,
             final_memory,
             hasher,

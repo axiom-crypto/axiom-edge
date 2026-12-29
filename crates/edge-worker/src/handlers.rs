@@ -9,15 +9,19 @@ use axum::{
 use dashmap::DashSet;
 use sdk_v2::StdIn;
 use serde::Serialize;
+#[cfg(not(feature = "mock-provers"))]
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::fs;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, instrument, warn};
 
 use protocol::{GeneralProveRequest, MessageEnvelope, ShardedAppProveRequest};
 
+#[cfg(not(feature = "mock-provers"))]
+use crate::artifacts::MergeProvers;
 use crate::prover_pool::{JobType, ProverPool};
 use crate::provers::{InternalProverJob, LeafProverJob, ProverResult, ShardedAppProverJob};
 use crate::result_client::ResultClient;
@@ -1509,6 +1513,7 @@ async fn drive_evm_prep_and_post(
         return;
     };
 
+    let merge_start = deferral_tail.is_some().then(Instant::now);
     // Compute the finished (post-merge) proof bytes + serialized merkle bytes.
     // Real deferral proof: run the merge and re-encode. Everything else (a
     // no-deferral proof, or mock mode) ships the raw internal bytes and carries
@@ -1571,6 +1576,9 @@ async fn drive_evm_prep_and_post(
 
     match prepped {
         Ok((finished_proof_bytes, merkle_bytes)) => {
+            if let Some(merge_start) = merge_start {
+                final_internal.state.prove_time_ms += merge_start.elapsed().as_millis() as u64;
+            }
             final_internal.state.proof = Some(finished_proof_bytes);
             final_internal.state.deferral_merkle_proofs_bytes = merkle_bytes;
             final_internal.state.ready_for_evm = true;
@@ -1637,6 +1645,7 @@ async fn drive_stark_deferral_merge_and_post(
         return;
     };
 
+    let merge_start = Instant::now();
     // Decode the raw final internal proof, run the shared tail merge
     // (`prove_def → prove_mixed → wrap`), and re-encode the merged proof and
     // its merkle proofs to wire bytes. The EVM path drives the same
@@ -1683,6 +1692,7 @@ async fn drive_stark_deferral_merge_and_post(
 
     match merged {
         Ok((merged_proof_bytes, merkle_bytes)) => {
+            final_internal.state.prove_time_ms += merge_start.elapsed().as_millis() as u64;
             final_internal.state.proof = Some(merged_proof_bytes);
             final_internal.state.deferral_merkle_proofs_bytes = Some(merkle_bytes);
             info!(
@@ -1713,14 +1723,8 @@ async fn drive_stark_deferral_merge_and_post(
 /// `ProofWithPublicValue` whose `.proof` is the merged inner stark proof
 /// that downstream root prove will consume.
 ///
-/// The deferral SDK is reconstructed thread-locally per call via
-/// `Sdk::from_deferral_cached_proving_key` (the SDK is `!Send + !Sync`,
-/// so it can't be cached on the shared artifact store). The
-/// SDK is then used through `Sdk::prover(exe)` to obtain a `StarkProver`
-/// whose public `agg_prover` + `def_prover` we drive directly — we
-/// deliberately bypass `StarkProver::prove` because we already have the
-/// VM-tree's final internal proof in hand and only need the deferral
-/// merge stages.
+/// The final VM proof is already available. Only the two aggregation
+/// provers are needed for the merge, so they can be reused across programs.
 ///
 /// Inputs the manager owns:
 /// - the per-circuit `DeferralInput` bytes — pushed just-in-time to this
@@ -1731,15 +1735,8 @@ async fn drive_stark_deferral_merge_and_post(
 ///   from manager tree-shape state). Mutated locally on this worker by
 ///   `prove_mixed`/`wrap_proof`; only the initial value crosses the wire.
 ///
-/// The merged proof's `deferral_merkle_proofs` is now computed
-/// here: the manager-forwarded final-side path (`tail.final_merkle_path_bytes`)
-/// is decoded, the initial-side path is rebuilt locally from the exe
-/// (`crate::deferral_merkle::build_initial_memory_tree`), both are
-/// finalized with `depth` from `DeferralPvs[DEF_PVS_AIR_ID]` of the
-/// merged inner proof, and the `DeferralMerkleProofs` returned alongside
-/// the merged `ProofWithPublicValue` so root prove can attach them to
-/// its `VmStarkProof`. The feature-gated deferral integration test covers the
-/// full end-to-end verification with real keygen and a real proof round-trip.
+/// Finalize the cached initial path and the manager-provided final path
+/// with the depth from the merged proof.
 #[cfg(not(feature = "mock-provers"))]
 fn run_deferral_tail_merge(
     proof_uuid: &str,
@@ -1752,7 +1749,7 @@ fn run_deferral_tail_merge(
 )> {
     use continuations_v2::circuit::inner::ProofsType;
     use sdk_v2::prover::InternalLayerMetadata as SdkInternalLayerMetadata;
-    use sdk_v2::{DeferralInput, Sdk};
+    use sdk_v2::DeferralInput;
     use std::borrow::Borrow;
     use verify_stark::{
         deferral::DeferralMerkleProofs,
@@ -1830,35 +1827,6 @@ fn run_deferral_tail_merge(
         ),
     }
 
-    // Look up the exe — needed for `Sdk::prover(exe)` even though we
-    // bypass `StarkProver::prove`. The SDK API path requires building an
-    // AppProver internally (~1 s of GPU init per tail merge; a future
-    // optimization is direct AggProver construction).
-    let exe = artifact_store
-        .vmexe(&context.program)
-        .ok_or_else(|| eyre::eyre!("vmexe for {} not loaded on this worker", context.program))?;
-
-    // Reconstruct the deferral-enabled SDK thread-locally from the cached pk.
-    info!(
-        "EVM prove[{}]: reconstructing thread-local deferral SDK from cached_pk",
-        proof_uuid
-    );
-    let sdk = Sdk::from_deferral_cached_proving_key((*deferral_artifacts.cached_pk).clone())
-        .map_err(|e| eyre::eyre!("Sdk::from_deferral_cached_proving_key failed: {}", e))?;
-
-    // `sdk.prover(exe)` constructs a `StarkProver { app_prover, agg_prover,
-    // deferral_setup }`. We only use `agg_prover` + the deferral prover; the
-    // AppProver inside is unused (sunk cost). (rc.3: the deferral prover moved
-    // from a `def_prover: Option<..>` field to `deferral_setup.prover()`.)
-    let stark_prover = sdk
-        .prover((*exe).clone())
-        .map_err(|e| eyre::eyre!("Sdk::prover failed: {}", e))?;
-    let agg_prover = &stark_prover.agg_prover;
-    let def_prover = stark_prover
-        .deferral_setup
-        .prover()
-        .ok_or_else(|| eyre::eyre!("Reconstructed deferral SDK has no deferral prover"))?;
-
     // Reconstruct the VM-tree's final stark proof from the worker's
     // bincode-encoded `ProofWithPublicValue`. `deferral_merkle_proofs`
     // is finalized after `wrap_proof` (we need `depth` from
@@ -1902,24 +1870,7 @@ fn run_deferral_tail_merge(
             )
         })?;
 
-    // Recompute the INITIAL-side depth-independent path locally
-    // from the exe (the initial memory tree is free and deterministic from
-    // the exe). The initial memory image is fully
-    // determined by `exe.init_memory`, so no executor state is needed.
-    // `vm_config.as_ref()` returns `&SystemConfig` (the SDK's
-    // `VmConfig: AsRef<SystemConfig>` impl), matching what
-    // `RootProverInstance::new` uses to read `memory_dimensions`.
-    let system_config = deferral_artifacts
-        .cached_pk
-        .app_pk
-        .app_vm_pk
-        .vm_config
-        .as_ref();
-    let memory_dimensions = system_config.memory_config.memory_dimensions();
-    let initial_tree =
-        crate::deferral_merkle::build_initial_memory_tree(exe.as_ref(), system_config);
-    let initial_depth_indep_path =
-        crate::deferral_merkle::extract_deferral_auth_path(&memory_dimensions, &initial_tree);
+    let initial_path = edge_artifacts.initial_deferral_path(&context.program)?;
 
     // Translate the manager-supplied wire metadata into the SDK type.
     let mut metadata = SdkInternalLayerMetadata {
@@ -1932,6 +1883,27 @@ fn run_deferral_tail_merge(
             protocol::ProofsTypeWire::Combined => ProofsType::Combined,
         },
     };
+
+    // Both callers already run on a blocking thread. Serialize just the GPU
+    // work, rebuilding the pair if a previous merge panicked while using it.
+    let slot = &deferral_artifacts.merge_provers;
+    let mut cache = slot.lock().unwrap_or_else(|poisoned| {
+        let mut cache = poisoned.into_inner();
+        // GPU buffer cleanup can panic too. Remove the stale pair first
+        // so its cleanup cannot fail the next proof or poison the slot again.
+        let stale = cache.take();
+        if catch_unwind(AssertUnwindSafe(|| drop(stale))).is_err() {
+            error!("Dropping deferral provers after a failed merge panicked");
+        }
+        slot.clear_poison();
+        cache
+    });
+    let provers = match cache.as_ref() {
+        Some(provers) => provers,
+        None => cache.insert(MergeProvers::build(&deferral_artifacts.cached_pk)?),
+    };
+    let agg_prover = &provers.agg_prover;
+    let def_prover = &provers.def_prover;
 
     // 1. prove_def — turn the per-circuit deferral inputs into aggregated
     //    deferral proofs, then collapse to one `DeferralProof`.
@@ -1974,6 +1946,7 @@ fn run_deferral_tail_merge(
     stark_proof = agg_prover
         .wrap_proof(stark_proof, &mut metadata)
         .map_err(|e| eyre::eyre!("agg_prover.wrap_proof failed: {}", e))?;
+    drop(cache);
 
     // Read `depth` from `DeferralPvs[DEF_PVS_AIR_ID]` of the merged
     // proof, then finalize both depth-independent paths (zero-pad the
@@ -1998,8 +1971,7 @@ fn run_deferral_tail_merge(
 
     let final_merkle_proof =
         crate::deferral_merkle::finalize_deferral_path(&final_depth_indep_path, depth);
-    let initial_merkle_proof =
-        crate::deferral_merkle::finalize_deferral_path(&initial_depth_indep_path, depth);
+    let initial_merkle_proof = crate::deferral_merkle::finalize_deferral_path(initial_path, depth);
     let deferral_merkle_proofs = DeferralMerkleProofs {
         initial_merkle_proof,
         final_merkle_proof,
@@ -2019,7 +1991,7 @@ fn run_deferral_tail_merge(
         metadata.internal_node_idx,
         proofs_type_label,
         depth,
-        memory_dimensions.overall_height(),
+        initial_path.len(),
     );
 
     // Re-encode the merged inner proof as a `ProofWithPublicValue` so the

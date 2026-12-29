@@ -50,6 +50,7 @@ static ARTIFACT_STORE: OnceCell<Arc<ArtifactStore>> = OnceCell::new();
 #[cfg(not(feature = "mock-provers"))]
 mod real_artifacts {
     use super::*;
+    use crate::deferral_merkle::{build_initial_memory_tree, extract_deferral_auth_path};
     use openvm_sdk_config::SdkVmConfig;
     use openvm_stark_backend::Val;
     // Deferral artifacts (unconditional — deferral proving is STARK-level and
@@ -58,9 +59,13 @@ mod real_artifacts {
     use sdk_v2::fs::read_object_from_file;
     use sdk_v2::keygen::{AggProvingKey, AppProvingKey, SdkCachedProvingKey};
     use sdk_v2::openvm_circuit::arch::instructions::exe::VmExe;
+    use sdk_v2::openvm_circuit::arch::SystemConfig;
+    use sdk_v2::prover::{AggProver, DeferralAggProver};
     use sdk_v2::Sdk;
     use sdk_v2::SC;
     use std::path::Path;
+    use std::sync::Mutex;
+    use std::time::Instant;
     use tracing::warn;
     // Halo2/root artifacts — only under `evm-prove`.
     #[cfg(feature = "evm-prove")]
@@ -84,18 +89,36 @@ mod real_artifacts {
         pub halo2_params_reader: Arc<CacheHalo2ParamsReader>,
     }
 
+    /// The SDK contains a thread-local transpiler. Only its two aggregation
+    /// provers need to survive between merges, and both can be shared.
+    pub(crate) struct MergeProvers {
+        pub agg_prover: Arc<AggProver>,
+        pub def_prover: Arc<DeferralAggProver>,
+    }
+
+    impl MergeProvers {
+        pub fn build(cached_pk: &SdkCachedProvingKey<SdkVmConfig>) -> Result<Self> {
+            let start = Instant::now();
+            let sdk = Sdk::from_deferral_cached_proving_key(cached_pk.clone())
+                .map_err(|e| eyre::eyre!("Sdk::from_deferral_cached_proving_key failed: {e}"))?;
+            let provers = Self {
+                agg_prover: sdk.agg_prover(),
+                def_prover: sdk.deferral_agg_prover().ok_or_else(|| {
+                    eyre::eyre!("Reconstructed deferral SDK has no deferral prover")
+                })?,
+            };
+            info!(
+                "Built deferral provers in {}ms",
+                start.elapsed().as_millis()
+            );
+            Ok(provers)
+        }
+    }
+
     /// Deferral-aware artifacts (verify-stark deferral path).
-    ///
-    /// Holds only the serialized `SdkCachedProvingKey` produced by
-    /// `keygen --with-deferral`. The full `Sdk` cannot live in the shared
-    /// `ArtifactStore` — its `Transpiler<F>` carries `Rc<dyn ...>` which is
-    /// `!Send + !Sync` — so each consumer thread reconstructs its own SDK via
-    /// [`Sdk::from_deferral_cached_proving_key`] when it needs one. The
-    /// reconstruction round-trip is verified once at load time (see
-    /// `try_load_deferral`) so a broken artifact surfaces at boot rather than
-    /// at first-prove. The per-worker reconstruction happens at the tail
-    /// flow's entry point (`run_deferral_tail_merge`).
     pub struct DeferralArtifacts {
+        /// Only workers that merge need to keep these keys on the device.
+        pub(crate) merge_provers: Mutex<Option<MergeProvers>>,
         pub cached_pk: Arc<SdkCachedProvingKey<SdkVmConfig>>,
         /// `def_hook_cached_commit` extracted at boot reconstruction. The
         /// VM-tree leaf/internal/internal_recursive provers must be built
@@ -110,12 +133,28 @@ mod real_artifacts {
         pub def_hook_commit: Digest,
     }
 
+    pub struct LoadedProgram {
+        pub exe: Arc<Exe>,
+        initial_path: OnceCell<Vec<Digest>>,
+    }
+
+    impl LoadedProgram {
+        /// The loadout fixes the executable and memory layout. Only the path
+        /// survives the first lookup, and each proof pads its own copy to depth.
+        fn initial_deferral_path(&self, config: &SystemConfig) -> &[Digest] {
+            self.initial_path.get_or_init(|| {
+                let tree = build_initial_memory_tree(&self.exe, config);
+                extract_deferral_auth_path(&config.memory_config.memory_dimensions(), &tree)
+            })
+        }
+    }
+
     /// Per-deployment shared keys + per-program vmexes.
     pub struct EdgeArtifacts {
         pub app_pk: Arc<AppProvingKey<SdkVmConfig>>,
         pub agg_stark_pk: Arc<AggProvingKey>,
         /// vmexe keyed by (name, version).
-        pub programs: HashMap<ProgramRef, Arc<Exe>>,
+        pub programs: HashMap<ProgramRef, LoadedProgram>,
         /// Root + halo2 keys + KZG params reader. The field itself is
         /// `#[cfg(feature = "evm-prove")]`-gated — stark-only builds don't
         /// compile it in. When the feature is on, `Some(...)` means the
@@ -136,6 +175,14 @@ mod real_artifacts {
     }
 
     impl EdgeArtifacts {
+        pub(crate) fn initial_deferral_path(&self, program: &ProgramRef) -> Result<&[Digest]> {
+            let loaded = self
+                .programs
+                .get(program)
+                .ok_or_else(|| eyre::eyre!("vmexe for {program} not loaded on this worker"))?;
+            Ok(loaded.initial_deferral_path(self.app_pk.app_vm_pk.vm_config.as_ref()))
+        }
+
         /// Load shared keys plus a vmexe for each entry in `programs`.
         ///
         /// **Deferral mode is a deployment toggle.** When
@@ -201,7 +248,13 @@ mod real_artifacts {
                     vmexe_path.display()
                 );
                 let exe: Exe = read_object_from_file(&vmexe_path)?;
-                program_map.insert(program.clone(), Arc::new(exe));
+                program_map.insert(
+                    program.clone(),
+                    LoadedProgram {
+                        exe: Arc::new(exe),
+                        initial_path: OnceCell::new(),
+                    },
+                );
             }
 
             #[cfg(feature = "evm-prove")]
@@ -289,7 +342,7 @@ mod real_artifacts {
             // Smoke-test reconstruction once at load time so a broken cached_pk
             // surfaces at boot, not at first-prove. The reconstructed SDK is
             // dropped — it can't be cached in `ArtifactStore` (its transpiler
-            // is `!Send`), so per-worker-thread reconstruction happens later.
+            // is `!Send`).
             info!("Verifying deferral SDK reconstruction round-trip");
             let rebuilt =
                 Sdk::from_deferral_cached_proving_key(cached_pk.clone()).map_err(|e| {
@@ -318,6 +371,7 @@ mod real_artifacts {
             drop(rebuilt);
 
             Ok(Some(DeferralArtifacts {
+                merge_provers: Mutex::new(None),
                 cached_pk: Arc::new(cached_pk),
                 def_hook_cached_commit,
                 def_hook_commit,
@@ -488,7 +542,8 @@ mod real_artifacts {
         pub fn vmexe(&self, program: &ProgramRef) -> Option<Arc<Exe>> {
             self.edge_artifacts
                 .as_ref()
-                .and_then(|a| a.programs.get(program).cloned())
+                .and_then(|a| a.programs.get(program))
+                .map(|loaded| loaded.exe.clone())
         }
 
         /// The configured loadout, even if loading is not yet complete.
@@ -507,6 +562,21 @@ mod real_artifacts {
                 None => false,
             }
         }
+    }
+
+    #[test]
+    fn initial_deferral_path_is_reused_per_executable() {
+        use sdk_v2::openvm_circuit::arch::instructions::riscv::RV32_MEMORY_AS;
+        let config = SystemConfig::default();
+        let program = |byte| LoadedProgram {
+            exe: Arc::new(Exe::default().with_init_memory([((RV32_MEMORY_AS, 0), byte)].into())),
+            initial_path: OnceCell::new(),
+        };
+        let a = program(1);
+        let b = program(2);
+        let first = a.initial_deferral_path(&config);
+        assert!(std::ptr::eq(first, a.initial_deferral_path(&config)));
+        assert_ne!(first, b.initial_deferral_path(&config));
     }
 }
 
