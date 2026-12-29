@@ -253,6 +253,7 @@ mod real_impl {
     use super::super::real_prover_types::{RecursionEngine, SdkVmBuilder};
     use super::*;
     use crate::artifacts::ArtifactStore;
+    use crate::deferral_merkle::{final_deferral_auth_path, DIGEST_SIZE};
     use crossbeam::channel::bounded;
     use openvm_sdk_config::SdkVmConfig;
     use proof::ProofWithPublicValue;
@@ -261,79 +262,58 @@ mod real_impl {
         deferral::DeferralState,
         execution_mode::{ExecutionCtx, MeteredCtx, Segment},
         hasher::poseidon2::vm_poseidon2_hasher,
-        SystemConfig, VmExecState, VmExecutor, VmInstance, VmState,
+        VmExecState, VmExecutor, VmInstance, VmState,
     };
+    use sdk_v2::openvm_circuit::system::memory::dimensions::MemoryDimensions;
     use sdk_v2::openvm_circuit::system::memory::merkle::public_values::UserPublicValuesProof;
-    use sdk_v2::openvm_circuit::system::memory::{dimensions::MemoryDimensions, AddressMap};
     use sdk_v2::prover::vm::new_local_prover;
     use sdk_v2::StdIn;
     use std::collections::VecDeque;
     use std::sync::Arc;
     use std::time::Instant;
     use tracing::error;
+    use verify_stark::deferral::DeferralMerkleProofs;
 
-    /// On a deferral job, extract the depth-independent
-    /// `(DEFERRAL_AS, 0)` authentication path from the final memory
-    /// image and encode it for the wire (`proof::encode_deferral_auth_path`).
-    /// Called from the terminal-segment branch of every prove path
-    /// (single-prover, parallel coordinator-consumer, parallel consumer).
-    /// Reuses the same `&memory` borrow as `UserPublicValuesProof::compute`
-    /// so we don't traverse memory twice.
-    ///
-    /// Mirrors openvm-sdk's pre-/post-`prove` tree build in
-    /// `stark.rs:82-152`, except depth is left unset here: only the
-    /// depth-independent path is shipped, and the tail worker finalizes
-    /// with `depth` from `DeferralPvs` (see
-    /// `crate::deferral_merkle::finalize_deferral_path`).
-    fn terminal_deferral_path_bytes(
-        memory: &AddressMap,
-        memory_dimensions: &MemoryDimensions,
-        hasher: &sdk_v2::openvm_circuit::arch::hasher::poseidon2::Poseidon2Hasher<proof::F>,
-    ) -> Result<Vec<u8>> {
-        let tree = crate::deferral_merkle::build_memory_tree(memory, memory_dimensions, hasher);
-        let path = crate::deferral_merkle::extract_deferral_auth_path(memory_dimensions, &tree);
-        proof::encode_deferral_auth_path(&path)
-            .map_err(|e| eyre::eyre!("encode_deferral_auth_path failed: {}", e))
-    }
+    /// `(final_merkle_path_bytes, deferral_merkle_proofs_bytes)` of an
+    /// `AppProofState`.
+    type TerminalDeferralBytes = (Option<Vec<u8>>, Option<Vec<u8>>);
 
-    /// On a deferral deployment, a proof that made no deferred calls
-    /// (`is_deferral_job == false`) still needs a depth-0
-    /// `DeferralMerkleProofs` attached before it can verify — the deferral
-    /// verifying key rejects a proof that carries none
-    /// (`MissingDeferralMerkleProofs`). A real deferral proof gets its merkle
-    /// proofs finalized on the tail worker; a no-deferral proof has no tail
-    /// worker, so the terminal app worker (the only stage holding both the
-    /// exe and the final memory) builds the COMPLETE depth-0 proofs here and
-    /// ships the encoded bytes downstream (stark: attached at persist; evm:
-    /// forwarded to root prove).
+    /// The terminal segment's deferral Merkle data. Both parts are `None` when
+    /// this is not a deferral deployment.
     ///
-    /// Returns `Ok(None)` when this is not a deferral deployment — today's
-    /// non-deferral path, byte-for-byte unchanged.
-    fn terminal_depth0_deferral_proofs_bytes(
+    /// A deferral job ships only the final path, and the tail worker finalizes it
+    /// once the merged proof fixes `depth`. A job without deferred calls has no
+    /// tail worker, yet a deferral verifying key rejects a proof without
+    /// `DeferralMerkleProofs`, so its complete depth-0 proofs are built here.
+    fn terminal_deferral_bytes(
         program: &protocol::ProgramRef,
-        system_config: &SystemConfig,
-        final_memory: &AddressMap,
-        hasher: &sdk_v2::openvm_circuit::arch::hasher::poseidon2::Poseidon2Hasher<proof::F>,
-    ) -> Result<Option<Vec<u8>>> {
-        let store = crate::artifacts::ArtifactStore::global()
-            .ok_or_else(|| eyre::eyre!("Artifact store not initialized"))?;
+        is_deferral_job: bool,
+        memory_dimensions: &MemoryDimensions,
+        final_top_tree: &[[proof::F; DIGEST_SIZE]],
+    ) -> Result<TerminalDeferralBytes> {
+        let store =
+            ArtifactStore::global().ok_or_else(|| eyre::eyre!("Artifact store not initialized"))?;
         let edge_artifacts = store
             .get_edge_artifacts()
             .ok_or_else(|| eyre::eyre!("Edge artifacts not loaded"))?;
         if !edge_artifacts.is_deferral_deployment() {
-            return Ok(None);
+            return Ok((None, None));
         }
-        let proofs = crate::deferral_merkle::depth0_deferral_merkle_proofs(
-            edge_artifacts.initial_deferral_path(program)?,
-            system_config,
-            final_memory,
-            hasher,
-        );
+        let initial_path = edge_artifacts.initial_deferral_path(program)?;
+        let final_path = final_deferral_auth_path(memory_dimensions, initial_path, final_top_tree);
+        if is_deferral_job {
+            let bytes = proof::encode_deferral_auth_path(&final_path)
+                .map_err(|e| eyre::eyre!("encode_deferral_auth_path failed: {}", e))?;
+            return Ok((Some(bytes), None));
+        }
         let mut bytes = Vec::new();
-        proofs
-            .encode(&mut bytes)
-            .map_err(|e| eyre::eyre!("encode depth-0 DeferralMerkleProofs failed: {}", e))?;
-        Ok(Some(bytes))
+        DeferralMerkleProofs {
+            initial_merkle_proof: initial_path.to_vec(),
+            final_merkle_proof: final_path,
+        }
+        .encode(&mut bytes)
+        .map_err(|e| eyre::eyre!("encode depth-0 DeferralMerkleProofs failed: {}", e))?;
+        Ok((None, Some(bytes)))
     }
 
     /// Validate deferral request shape and load each `DeferralState` from its
@@ -938,30 +918,16 @@ mod real_impl {
                     &memory.memory,
                     top_tree,
                 ));
-                if is_deferral_job {
-                    match terminal_deferral_path_bytes(&memory.memory, &memory_dimensions, &hasher)
-                    {
-                        Ok(bytes) => final_merkle_path_bytes = Some(bytes),
-                        Err(e) => {
-                            prover_err = Some(e);
-                            break;
-                        }
-                    }
-                } else {
-                    // Deferral deployment + no deferral input for this proof →
-                    // build the depth-0 DeferralMerkleProofs the deferral VK
-                    // still requires. `None` (no-op) on a non-deferral deployment.
-                    match terminal_depth0_deferral_proofs_bytes(
-                        &job.context.program,
-                        &vm_config.system.config,
-                        &memory.memory,
-                        &hasher,
-                    ) {
-                        Ok(bytes) => deferral_merkle_proofs_bytes = bytes,
-                        Err(e) => {
-                            prover_err = Some(e);
-                            break;
-                        }
+                match terminal_deferral_bytes(
+                    &job.context.program,
+                    is_deferral_job,
+                    &memory_dimensions,
+                    top_tree,
+                ) {
+                    Ok(bytes) => (final_merkle_path_bytes, deferral_merkle_proofs_bytes) = bytes,
+                    Err(e) => {
+                        prover_err = Some(e);
+                        break;
                     }
                 }
             }
@@ -1145,34 +1111,18 @@ mod real_impl {
                     &memory.memory,
                     top_tree,
                 ));
-                if is_deferral_job {
-                    match terminal_deferral_path_bytes(&memory.memory, &memory_dimensions, &hasher)
-                    {
-                        Ok(bytes) => final_merkle_path_bytes = Some(bytes),
-                        Err(e) => {
-                            return consumer_failure(format!(
-                                "Consumer deferral path extraction failed for segment {}: {}",
-                                prove_data.segment_idx, e
-                            ));
-                        }
-                    }
-                } else {
-                    // Deferral deployment + no deferral input for this proof →
-                    // build the depth-0 DeferralMerkleProofs the deferral VK
-                    // still requires. `None` (no-op) on a non-deferral deployment.
-                    match terminal_depth0_deferral_proofs_bytes(
-                        &context.program,
-                        &vm_config.system.config,
-                        &memory.memory,
-                        &hasher,
-                    ) {
-                        Ok(bytes) => deferral_merkle_proofs_bytes = bytes,
-                        Err(e) => {
-                            return consumer_failure(format!(
-                                "Consumer depth-0 deferral merkle build failed for segment {}: {}",
-                                prove_data.segment_idx, e
-                            ));
-                        }
+                match terminal_deferral_bytes(
+                    &context.program,
+                    is_deferral_job,
+                    &memory_dimensions,
+                    top_tree,
+                ) {
+                    Ok(bytes) => (final_merkle_path_bytes, deferral_merkle_proofs_bytes) = bytes,
+                    Err(e) => {
+                        return consumer_failure(format!(
+                            "Consumer deferral path failed for segment {}: {}",
+                            prove_data.segment_idx, e
+                        ));
                     }
                 }
             }
@@ -1520,30 +1470,16 @@ mod real_impl {
                     &memory.memory,
                     top_tree,
                 ));
-                if is_deferral_job {
-                    match terminal_deferral_path_bytes(&memory.memory, &memory_dimensions, &hasher)
-                    {
-                        Ok(bytes) => final_merkle_path_bytes = Some(bytes),
-                        Err(e) => {
-                            prover_err = Some(e);
-                            break;
-                        }
-                    }
-                } else {
-                    // Deferral deployment + no deferral input for this proof →
-                    // build the depth-0 DeferralMerkleProofs the deferral VK
-                    // still requires. `None` (no-op) on a non-deferral deployment.
-                    match terminal_depth0_deferral_proofs_bytes(
-                        &job.context.program,
-                        &vm_config.system.config,
-                        &memory.memory,
-                        &hasher,
-                    ) {
-                        Ok(bytes) => deferral_merkle_proofs_bytes = bytes,
-                        Err(e) => {
-                            prover_err = Some(e);
-                            break;
-                        }
+                match terminal_deferral_bytes(
+                    &job.context.program,
+                    is_deferral_job,
+                    &memory_dimensions,
+                    top_tree,
+                ) {
+                    Ok(bytes) => (final_merkle_path_bytes, deferral_merkle_proofs_bytes) = bytes,
+                    Err(e) => {
+                        prover_err = Some(e);
+                        break;
                     }
                 }
             }

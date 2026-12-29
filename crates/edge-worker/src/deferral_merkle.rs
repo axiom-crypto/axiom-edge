@@ -8,10 +8,10 @@
 //! `crates/sdk/src/prover/stark.rs:80-156`; edge splits the work across
 //! stages:
 //!
-//! - **Terminal app worker** has `final_memory` in hand after the last
-//!   segment proves (`sharded_app_prover.rs`); it builds the final memory
-//!   tree and extracts the **depth-independent** `(DEFERRAL_AS, 0)` path
-//!   here (`extract_deferral_auth_path`).
+//! - **Terminal app worker** takes the **depth-independent** final path from
+//!   the cached initial path and the address-space roots that proving the last
+//!   segment left behind (`final_deferral_auth_path`). It never hashes the
+//!   final memory, which takes seconds of CPU time.
 //! - **Tail worker** reads the cached initial path for this executable and
 //!   finalizes both paths with the depth from the merged proof.
 //!
@@ -35,7 +35,7 @@ use sdk_v2::openvm_circuit::{
         instructions::{exe::VmExe, DEFERRAL_AS},
         SystemConfig, VmState,
     },
-    system::memory::{dimensions::MemoryDimensions, merkle::MerkleTree, AddressMap, CHUNK},
+    system::memory::{dimensions::MemoryDimensions, merkle::MerkleTree, CHUNK},
 };
 
 /// Length of one digest in field elements (BabyBear). Equals openvm's
@@ -117,39 +117,35 @@ pub fn build_initial_memory_tree(
         Vec::<Vec<F>>::new(),
     );
     let hasher: Poseidon2Hasher<F> = vm_poseidon2_hasher();
-    build_memory_tree(&initial_state.memory.memory, &memory_dimensions, &hasher)
+    MerkleTree::from_memory(&initial_state.memory.memory, &memory_dimensions, &hasher)
 }
 
-/// Thin wrapper over `MerkleTree::from_memory` — exists so callers don't
-/// need to spell out the hasher type (it's used by both the terminal
-/// worker's final-tree build and the tail's initial-tree build).
-pub fn build_memory_tree(
-    memory: &AddressMap,
-    memory_dimensions: &MemoryDimensions,
-    hasher: &Poseidon2Hasher<F>,
-) -> MerkleTree<F, DIGEST_SIZE> {
-    MerkleTree::from_memory(memory, memory_dimensions, hasher)
-}
-
-/// Build the COMPLETE `DeferralMerkleProofs` for a proof that made no
-/// deferred calls (`depth == 0`), running on a deferral deployment.
+/// The depth-independent `(DEFERRAL_AS, 0)` path in the final memory tree.
 ///
-/// A deferral-configured verifying key requires *every* proof — even one
-/// with an empty deferral accumulator — to carry `DeferralMerkleProofs`
-/// (`openvm/crates/verify/src/lib.rs:329` → `MissingDeferralMerkleProofs`).
-/// At depth zero the initial path is used unchanged.
-pub fn depth0_deferral_merkle_proofs(
+/// Siblings inside the deferral address space match the initial tree: the
+/// verifier rejects proofs whose paths differ there. The rest are roots of
+/// address-space subtrees, read from `final_top_tree`, the tree over those
+/// roots that `VirtualMachine::memory_top_tree` returns after the last segment.
+/// `UserPublicValuesProof::compute` reads its upper siblings from it as well.
+pub fn final_deferral_auth_path(
+    memory_dimensions: &MemoryDimensions,
     initial_path: &[[F; DIGEST_SIZE]],
-    system_config: &SystemConfig,
-    final_memory: &AddressMap,
-    hasher: &Poseidon2Hasher<F>,
-) -> verify_stark::deferral::DeferralMerkleProofs<F> {
-    let memory_dimensions = system_config.memory_config.memory_dimensions();
-    let final_tree = build_memory_tree(final_memory, &memory_dimensions, hasher);
-    verify_stark::deferral::DeferralMerkleProofs {
-        initial_merkle_proof: initial_path.to_vec(),
-        final_merkle_proof: extract_deferral_auth_path(&memory_dimensions, &final_tree),
+    final_top_tree: &[[F; DIGEST_SIZE]],
+) -> Vec<[F; DIGEST_SIZE]> {
+    let address_height = memory_dimensions.address_height;
+    let num_addr_spaces = 1usize << memory_dimensions.addr_space_height;
+    assert_eq!(initial_path.len(), memory_dimensions.overall_height());
+    assert_eq!(final_top_tree.len(), 2 * num_addr_spaces - 1);
+
+    let mut path = initial_path[..address_height].to_vec();
+    // Node indices start at 1 for the root, and the slice starts at the root.
+    let deferral_space = memory_dimensions.label_to_index((DEFERRAL_AS, 0)) >> address_height;
+    let mut node_idx = num_addr_spaces + deferral_space as usize;
+    while node_idx > 1 {
+        path.push(final_top_tree[(node_idx ^ 1) - 1]);
+        node_idx >>= 1;
     }
+    path
 }
 
 #[cfg(test)]
@@ -289,5 +285,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Reading the upper siblings from the top tree gives the path that hashing
+    /// the whole final memory gives, while other address spaces change.
+    #[test]
+    fn final_path_matches_the_full_final_tree() {
+        let (memory_config, initial_memory, hasher) = make_memory(0xbeef);
+        let memory_dimensions = memory_config.memory_dimensions();
+        let (_, mut final_memory, _) = make_memory(0xc0ffee);
+        final_memory.mem[DEFERRAL_AS as usize] = initial_memory.mem[DEFERRAL_AS as usize].clone();
+        let initial_tree = MerkleTree::from_memory(&initial_memory, &memory_dimensions, &hasher);
+        let final_tree = MerkleTree::from_memory(&final_memory, &memory_dimensions, &hasher);
+        let top_tree = final_tree.top_tree(memory_dimensions.addr_space_height);
+
+        let initial_path = extract_deferral_auth_path(&memory_dimensions, &initial_tree);
+        let final_path = final_deferral_auth_path(&memory_dimensions, &initial_path, &top_tree);
+
+        assert_ne!(final_path, initial_path);
+        assert_eq!(
+            final_path,
+            extract_deferral_auth_path(&memory_dimensions, &final_tree)
+        );
     }
 }
