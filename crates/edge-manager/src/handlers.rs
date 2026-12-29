@@ -1347,17 +1347,15 @@ pub async fn proof_result(State(state): State<Arc<AppState>>, body: Bytes) -> im
         );
     }
 
-    // A final artifact seals result accumulation before persistence. Failed
-    // and canceled proofs are also sealed; Failing waits for worker drain.
+    // A sealed proof that is still `InProgress` has its final artifact. Failing
+    // proofs wait for their workers to drain and are finalized below.
     if sealed_for_results {
-        let is_failing = {
-            let ps = state.proof_states.get(&proof_uuid).map(|s| s.clone());
-            match ps {
-                Some(ps) => matches!(ps.lock().await.status, ProofStatus::Failing(_)),
-                None => false,
-            }
+        let ps = state.proof_states.get(&proof_uuid).map(|s| s.clone());
+        let has_final_artifact = match ps {
+            Some(ps) => matches!(ps.lock().await.status, ProofStatus::InProgress),
+            None => false,
         };
-        if !is_failing {
+        if has_final_artifact {
             finalize_proof(&state, &proof_uuid).await;
         }
     }
