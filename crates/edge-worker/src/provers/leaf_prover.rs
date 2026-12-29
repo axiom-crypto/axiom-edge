@@ -2,13 +2,7 @@
 //!
 //! This prover aggregates app proofs into leaf proofs in the recursion tree.
 //!
-//! # Architecture
-//!
-//! The `LeafProverInstance` struct holds the reusable leaf prover that is expensive
-//! to create. Worker threads create one instance at startup and reuse it across all
-//! jobs via `prove_leaf_with_prover`.
-//!
-//! The `prove_leaf` function is used in mock mode and creates instances internally.
+//! Each job borrows the worker's shared VM aggregation prover.
 
 use eyre::Result;
 #[cfg(feature = "mock-provers")]
@@ -95,62 +89,13 @@ fn prove_leaf_impl(job: LeafProverJob) -> Result<Vec<ProofResult>> {
 
 #[cfg(not(feature = "mock-provers"))]
 mod real_impl {
-    use super::super::real_prover_types::{
-        ChildVkKind, LeafProver, RecursionEngine, VerifierCircuitType,
-    };
+    use super::super::real_prover_types::{ChildVkKind, RecursionEngine};
     use super::*;
     use crate::artifacts::ArtifactStore;
     use proof::ProofWithPublicValue;
     use protocol::{LeafProof, LeafProofState};
     use sdk_v2::config::MAX_NUM_CHILDREN_LEAF;
-    use std::sync::Arc;
-
-    /// Leaf prover instance that holds reusable prover state.
-    ///
-    /// This struct is created once per worker thread and reused across jobs.
-    pub struct LeafProverInstance {
-        /// The leaf prover for aggregation. Carries `def_hook_commit =
-        /// Some(...)` iff the worker is in deferral mode.
-        pub prover: LeafProver,
-    }
-
-    impl LeafProverInstance {
-        /// Create a new leaf prover instance from global artifacts.
-        ///
-        /// This should be called once per worker thread at startup.
-        pub fn new() -> Result<Self> {
-            let artifact_store = ArtifactStore::global()
-                .ok_or_else(|| eyre::eyre!("Artifact store not initialized"))?;
-            let edge_artifacts = artifact_store
-                .get_edge_artifacts()
-                .ok_or_else(|| eyre::eyre!("Edge artifacts not loaded"))?;
-
-            // Get the app verifying key (child_vk for leaf prover). In
-            // deferral mode `edge_artifacts.app_pk` already points at
-            // `cached_pk.app_pk`, so this is the deferral app_vk
-            // automatically.
-            let app_vk = Arc::new(edge_artifacts.app_pk.get_app_vk().vk);
-            // `def_hook_cached_commit` is `Some(...)` iff the worker is
-            // in deferral mode — bakes the deferral hook AIR into the
-            // leaf circuit (gating #3). `None` on the default path.
-            let def_hook_cached_commit = edge_artifacts.def_hook_cached_commit();
-
-            info!(
-                "Creating LeafProverInstance (deferral_mode={})",
-                def_hook_cached_commit.is_some()
-            );
-            // `Leaf` because leaf proofs aggregate app proofs (not recursive).
-            let prover: LeafProver = LeafProver::from_pk::<RecursionEngine>(
-                app_vk,
-                edge_artifacts.agg_stark_pk.prefix.leaf.clone(),
-                VerifierCircuitType::Leaf,
-                def_hook_cached_commit,
-            );
-            info!("LeafProverInstance created successfully");
-
-            Ok(Self { prover })
-        }
-    }
+    use sdk_v2::prover::AggProver;
 
     /// Execute leaf proving using a provided prover instance.
     ///
@@ -161,10 +106,7 @@ mod real_impl {
         segment_end = job.segment_end,
         num_app_proofs = job.app_proofs.len()
     ))]
-    pub fn prove_leaf_with_prover(
-        job: LeafProverJob,
-        prover_instance: &LeafProverInstance,
-    ) -> ProverResult {
+    pub fn prove_leaf_with_prover(job: LeafProverJob, agg_prover: &AggProver) -> ProverResult {
         info!(
             "Starting leaf prove (with prover): segment_start={}, segment_end={}, app_proofs={}",
             job.segment_start,
@@ -172,7 +114,7 @@ mod real_impl {
             job.app_proofs.len()
         );
 
-        match prove_leaf_impl_with_prover(job, prover_instance) {
+        match prove_leaf_impl_with_prover(job, agg_prover) {
             Ok(results) => ProverResult::Success(results),
             Err(e) => ProverResult::Error(format!("Leaf prove failed: {}", e)),
         }
@@ -180,7 +122,7 @@ mod real_impl {
 
     fn prove_leaf_impl_with_prover(
         job: LeafProverJob,
-        prover_instance: &LeafProverInstance,
+        agg_prover: &AggProver,
     ) -> Result<Vec<ProofResult>> {
         // Validate inputs
         if job.app_proofs.is_empty() {
@@ -213,7 +155,7 @@ mod real_impl {
             ));
         }
 
-        let leaf_prover = &prover_instance.prover;
+        let leaf_prover = &agg_prover.leaf_prover;
 
         // Get user public values from the last proof if present
         // (only the terminal segment should have user public values)
@@ -261,19 +203,14 @@ mod real_impl {
         Ok(vec![ProofResult::Leaf(result)])
     }
 
-    /// Legacy implementation that creates its own prover instance.
-    ///
-    /// This is kept for backward compatibility but should be avoided in favor
-    /// of `prove_leaf_with_prover` which reuses prover instances.
     pub fn prove_leaf_impl(job: LeafProverJob) -> Result<Vec<ProofResult>> {
-        // Create a temporary prover instance (inefficient - avoid in production)
-        let prover_instance = LeafProverInstance::new()?;
-        prove_leaf_impl_with_prover(job, &prover_instance)
+        let prover = ArtifactStore::agg_prover()?;
+        prove_leaf_impl_with_prover(job, &prover)
     }
 }
 
 #[cfg(not(feature = "mock-provers"))]
-pub use real_impl::{prove_leaf_with_prover, LeafProverInstance};
+pub use real_impl::prove_leaf_with_prover;
 
 #[cfg(not(feature = "mock-provers"))]
 fn prove_leaf_impl(job: LeafProverJob) -> Result<Vec<ProofResult>> {

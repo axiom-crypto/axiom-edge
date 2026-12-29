@@ -74,13 +74,8 @@ mod real_impl {
 
     /// Reusable root prover state, built once per root worker thread.
     ///
-    /// Holds the wrapped sdk-v2 root prover plus its own
-    /// `internal_recursive_prover` (the wrap-retry path's executor) and a
-    /// cached recursion engine. The recursive internal prover is built
-    /// locally from the agg key — keygen-equivalent to the one inside
-    /// `InternalProverInstance`, but owned independently so the root worker
-    /// thread doesn't need to share state with internal worker threads (and
-    /// `RootProver`'s access pattern is single-threaded against this prover).
+    /// The root retry loop owns just the recursive prover so dedicated
+    /// EVM workers can skip the full VM aggregation prover.
     ///
     /// `root_engine` is cached here  — `create_engine()`
     /// is non-trivial (FRI/whir parameter materialization)

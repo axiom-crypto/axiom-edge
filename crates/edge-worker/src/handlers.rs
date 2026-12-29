@@ -9,8 +9,6 @@ use axum::{
 use dashmap::DashSet;
 use sdk_v2::StdIn;
 use serde::Serialize;
-#[cfg(not(feature = "mock-provers"))]
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -20,8 +18,6 @@ use tracing::{error, info, instrument, warn};
 
 use protocol::{GeneralProveRequest, MessageEnvelope, ShardedAppProveRequest};
 
-#[cfg(not(feature = "mock-provers"))]
-use crate::artifacts::MergeProvers;
 use crate::prover_pool::{JobType, ProverPool};
 use crate::provers::{InternalProverJob, LeafProverJob, ProverResult, ShardedAppProverJob};
 use crate::result_client::ResultClient;
@@ -1884,26 +1880,8 @@ fn run_deferral_tail_merge(
         },
     };
 
-    // Both callers already run on a blocking thread. Serialize just the GPU
-    // work, rebuilding the pair if a previous merge panicked while using it.
-    let slot = &deferral_artifacts.merge_provers;
-    let mut cache = slot.lock().unwrap_or_else(|poisoned| {
-        let mut cache = poisoned.into_inner();
-        // GPU buffer cleanup can panic too. Remove the stale pair first
-        // so its cleanup cannot fail the next proof or poison the slot again.
-        let stale = cache.take();
-        if catch_unwind(AssertUnwindSafe(|| drop(stale))).is_err() {
-            error!("Dropping deferral provers after a failed merge panicked");
-        }
-        slot.clear_poison();
-        cache
-    });
-    let provers = match cache.as_ref() {
-        Some(provers) => provers,
-        None => cache.insert(MergeProvers::build(&deferral_artifacts.cached_pk)?),
-    };
-    let agg_prover = &provers.agg_prover;
-    let def_prover = &provers.def_prover;
+    let agg_prover = edge_artifacts.agg_prover()?;
+    let def_prover = deferral_artifacts.merge_prover()?;
 
     // 1. prove_def — turn the per-circuit deferral inputs into aggregated
     //    deferral proofs, then collapse to one `DeferralProof`.
@@ -1946,7 +1924,6 @@ fn run_deferral_tail_merge(
     stark_proof = agg_prover
         .wrap_proof(stark_proof, &mut metadata)
         .map_err(|e| eyre::eyre!("agg_prover.wrap_proof failed: {}", e))?;
-    drop(cache);
 
     // Read `depth` from `DeferralPvs[DEF_PVS_AIR_ID]` of the merged
     // proof, then finalize both depth-independent paths (zero-pad the

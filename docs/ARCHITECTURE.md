@@ -111,7 +111,9 @@ The configured proof timeout is enforced: a watchdog marks any proof exceeding `
 
 ### Worker prover-thread death
 
-A worker builds its leaf/internal provers once at startup, inside each prover thread. If construction fails (or a thread later dies), that thread exits and its slot stays un-initialized — the worker is **not** restarted in-process, and there is no manager→worker cancel channel. This is an availability concern only: a dead thread yields no result, never a wrong one. Containment is external:
+Each STARK worker loads one VM aggregation prover at startup. Leaf threads, internal threads and deferral merges share its keys. OpenVM creates a fresh engine and proving context for each job. The separate deferral prover stays resident only after the worker runs a merge.
+
+A failed prover thread leaves its slot uninitialized. The worker has no in-process thread restart or manager-to-worker cancellation channel.
 
 - The proof timeout above fails any proof that wedges on a dead worker (bounded by `[proof] timeout_secs`, not infinite).
 - `/readyz` reports the node not-ready while any prover is un-initialized, so a load balancer gating on readiness stops routing to it.
