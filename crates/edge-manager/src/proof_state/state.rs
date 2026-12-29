@@ -646,12 +646,16 @@ mod tests {
     #[test]
     fn test_mark_timed_out_transitions_state() {
         let mut state = ProofState::new(make_context(), 1_000_000, 4, 4, 3, 60);
+        let last_result = Utc::now() - chrono::Duration::hours(1);
+        state.last_updated = last_result;
         state.mark_timed_out();
         // Timeout moves to Failing (transient), not Failed. The drain
         // orchestrator transitions Failing → Failed once workers report.
         assert!(matches!(state.status, ProofStatus::Failing(ref m) if m.contains("timed out")));
         assert!(state.last_error_result.is_some());
         assert_eq!(state.last_error_result.as_ref().unwrap().step, "timeout");
+        // The drain TTL counts from the timeout, not from the last result.
+        assert!(state.last_updated > last_result);
     }
 
     #[test]

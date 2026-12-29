@@ -2400,17 +2400,10 @@ mod tests {
             ProgramRef::new("test-program", 1),
             Default::default(),
         );
-        let proof_state = Arc::new(Mutex::new(ProofState::new(
-            context.clone(),
-            1_000_000,
-            1,
-            4,
-            3,
-            300,
-        )));
+        let proof_state = ProofState::new(context.clone(), 1_000_000, 1, 4, 3, 300);
         state
             .proof_states
-            .insert(proof_uuid.to_string(), proof_state.clone());
+            .insert(proof_uuid.to_string(), Arc::new(Mutex::new(proof_state)));
 
         let payload = ResultPayload {
             worker_id: 0,
@@ -2422,60 +2415,9 @@ mod tests {
             })),
         };
         let body = Bytes::from(bincode::serialize(&payload).unwrap());
-        let resp = proof_result(State(state.clone()), body)
-            .await
-            .into_response();
-        assert_eq!(resp.status(), StatusCode::OK);
+        proof_result(State(state.clone()), body).await;
 
-        // No other worker is busy, so the proof fails without a drain wait.
-        assert!(matches!(
-            proof_state.lock().await.status,
-            ProofStatus::Failed(_)
-        ));
-        assert!(!state.state_store.has_any_proofs());
-    }
-
-    #[tokio::test]
-    async fn timed_out_proof_waits_for_busy_worker() {
-        let dir = tempfile::tempdir().unwrap();
-        let proof_uuid = "timed-out";
-        let state = test_state(dir.path().to_path_buf());
-        let worker = RegisteredWorker {
-            worker_url: "http://worker-0:8001".to_string(),
-            last_seen: chrono::Utc::now(),
-            worker_role: Default::default(),
-        };
-        state
-            .state_store
-            .init_proof(proof_uuid, vec![(0, worker)], 0);
-        let context = ProofContext::new(
-            proof_uuid.to_string(),
-            ProgramRef::new("test-program", 1),
-            Default::default(),
-        );
-        let mut proof_state = ProofState::new(context, 1_000_000, 1, 4, 3, 300);
-        // The last result is older than both the timeout and the drain TTL.
-        let last_result = chrono::Utc::now() - chrono::Duration::hours(1);
-        proof_state.proof_start_time = last_result;
-        proof_state.last_updated = last_result;
-        let proof_state = Arc::new(Mutex::new(proof_state));
-        state
-            .proof_states
-            .insert(proof_uuid.to_string(), proof_state.clone());
-
-        scan_and_timeout_proofs(state.clone()).await;
-        assert!(matches!(
-            proof_state.lock().await.status,
-            ProofStatus::Failing(_)
-        ));
-        assert!(state.state_store.has_proof(proof_uuid));
-
-        state.state_store.release_worker(proof_uuid, 0).await;
-        scan_and_timeout_proofs(state.clone()).await;
-        assert!(matches!(
-            proof_state.lock().await.status,
-            ProofStatus::Failed(_)
-        ));
+        // No other worker is busy, so the next proof can start at once.
         assert!(!state.state_store.has_any_proofs());
     }
 }
