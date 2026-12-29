@@ -297,9 +297,7 @@ mod tests {
         final_memory.mem[DEFERRAL_AS as usize] = initial_memory.mem[DEFERRAL_AS as usize].clone();
         let initial_tree = MerkleTree::from_memory(&initial_memory, &memory_dimensions, &hasher);
         let final_tree = MerkleTree::from_memory(&final_memory, &memory_dimensions, &hasher);
-        let top_tree: Vec<_> = (1..2u64 << memory_dimensions.addr_space_height)
-            .map(|node_idx| final_tree.get_node(node_idx))
-            .collect();
+        let top_tree = final_tree.top_tree(memory_dimensions.addr_space_height);
 
         let initial_path = extract_deferral_auth_path(&memory_dimensions, &initial_tree);
         let final_path = final_deferral_auth_path(&memory_dimensions, &initial_path, &top_tree);
