@@ -39,7 +39,7 @@ The manager pushes work to workers. Workers do not poll for work.
 
 ## Worker
 
-Each worker owns a thread-pinned prover pool. Per-program CPU execution artifacts are built once at startup and shared across the pool; the GPU prover is loaded lazily per program and swapped when a job targets a different program, so a worker can serve any program in the loadout without holding every program's GPU state at once.
+Each worker owns a thread-pinned prover pool. Per-program CPU execution artifacts are built once at startup and shared across the pool; the GPU prover is built on the first job and keeps the shared proving key loaded. A job for a different program replaces only the program in it, so a worker can serve any program in the loadout without holding every program's GPU state at once.
 
 Worker endpoints:
 

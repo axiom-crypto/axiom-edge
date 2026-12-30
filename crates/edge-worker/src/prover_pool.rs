@@ -455,13 +455,12 @@ impl Drop for ActiveLeafJobScope {
 ///
 /// **Multi-ELF (swap design):** the app pool is a flat `Vec<AppWorkerHandle>`
 /// of size `max_app_provers`. Each app worker holds an
-/// `Option<(ProgramRef, ProverType)>` and lazily (re)builds the GPU
-/// prover when a job for a different program arrives. Leaf and internal
+/// `Option<(ProgramRef, ProverType)>`, builds the GPU prover on its first
+/// job and switches its program when a job needs another. Leaf and internal
 /// workers use the same aggregation prover for every program.
 pub struct ProverPool {
     /// Flat pool of `max_app_provers` workers. Workers self-load the
-    /// right `ProverType` on every job; load-on-first-use, drop+rebuild
-    /// only on program switch.
+    /// right program on every job.
     app_workers: Vec<WorkerHandle<AppProverJob>>,
     leaf_workers: Vec<WorkerHandle<LeafProverJobWrapper>>,
     internal_workers: Vec<WorkerHandle<InternalProverJobWrapper>>,
@@ -512,8 +511,8 @@ impl ProverPool {
     /// unloaded (`Option<(ProgramRef, ProverType)> = None`) and lazily
     /// load on first job that targets a particular program — they look
     /// up `AppExecutionInstances` from `app_ctx.execution_instances`,
-    /// build a `ProverType` via `app_pk + exe`, and hold both until the
-    /// next program switch.
+    /// build a `ProverType` via `app_pk + exe`, and keep it across program
+    /// switches.
     ///
     /// # Failure handling
     ///
@@ -724,12 +723,11 @@ impl ProverPool {
     /// App worker loop (real mode) — program-agnostic, lazy load + swap.
     ///
     /// Holds `Option<(ProgramRef, ProverType)>` for whatever program is
-    /// currently loaded (`None` at boot, i.e. 0 GPU memory). On each
-    /// job: if the target program differs from what's loaded, drop the
-    /// existing prover (frees ~1.66 GB GPU) and build a new one
-    /// (~1 s); then look up the program's pre-built
-    /// `AppExecutionInstances` from `app_ctx` and invoke the inner
-    /// closure.
+    /// currently loaded (`None` at boot, i.e. 0 GPU memory). The first job
+    /// builds the GPU prover, and a job for another program replaces only the
+    /// program in it: the proving key belongs to the VM config, which every
+    /// program shares. The job then runs with the program's pre-built
+    /// `AppExecutionInstances` from `app_ctx`.
     #[cfg(not(feature = "mock-provers"))]
     fn app_worker_loop(
         name: &str,
@@ -769,8 +767,14 @@ impl ProverPool {
                         worker_free.notify_waiters();
 
                         let result = Self::handle_panic_result(name, result);
+                        let failed = matches!(result, ProverResult::Error(_));
                         if result_sender.send(result).is_err() {
                             warn!("Worker {name}: result receiver dropped");
+                        }
+                        if failed {
+                            // A job that stopped midway can leave trace counts and
+                            // memory in the VM, which would spoil the next proof.
+                            loaded = None;
                         }
                     }
                     Err(_) => {
@@ -857,44 +861,27 @@ impl ProverPool {
             }
         };
 
-        // Swap GPU prover if loaded program differs from target.
-        let previous_program = loaded.as_ref().map(|(program, _)| program.clone());
-        let needs_swap = previous_program
-            .as_ref()
-            .map(|program| program != &target)
-            .unwrap_or(true);
-        if needs_swap {
-            if previous_program.is_some() {
+        let exe = instances.exe.clone();
+        let prover = match loaded.take() {
+            Some((program, prover)) if program == target => Ok(prover),
+            Some((from, prover)) => {
                 APP_SWAPS_TOTAL.fetch_add(1, Ordering::Relaxed);
+                info!(worker = name, from = %from, to = %target, "switching GPU prover program");
+                crate::provers::switch_gpu_prover(prover, &target, exe)
             }
-            // Drop existing first so its 1.66 GB frees before we
-            // allocate the next one.
-            *loaded = None;
-            match previous_program {
-                Some(from) => info!(
-                    worker = name,
-                    from = %from,
-                    to = %target,
-                    "swapping GPU prover"
-                ),
-                None => info!(worker = name, to = %target, "loading GPU prover"),
+            None => {
+                info!(worker = name, to = %target, "loading GPU prover");
+                crate::provers::build_gpu_prover(&target, &app_ctx.app_pk, exe)
             }
-            let prover = match crate::provers::build_gpu_prover(
-                &target,
-                &app_ctx.app_pk,
-                instances.exe.clone(),
-            ) {
-                Ok(p) => p,
-                Err(e) => {
-                    return ProverResult::Error(format!(
-                        "Worker {name}: failed to build GPU prover for {target}: {e}"
-                    ));
-                }
-            };
-            *loaded = Some((target.clone(), prover));
-        }
-
-        let prover = &mut loaded.as_mut().expect("just-loaded above").1;
+        };
+        let prover = match prover {
+            Ok(prover) => &mut loaded.insert((target, prover)).1,
+            Err(e) => {
+                return ProverResult::Error(format!(
+                    "Worker {name}: failed to load program into GPU prover: {e}"
+                ));
+            }
+        };
 
         match job {
             AppProverJob::ShardedApp { job, .. } => {
@@ -1034,8 +1021,8 @@ impl ProverPool {
     /// Submit an sharded app proving job.
     ///
     /// Workers are program-agnostic in the swap design — any free
-    /// worker can take the job and will self-load the right
-    /// `ProverType` if it doesn't already match `job.context.program`.
+    /// worker can take the job and will switch its prover to
+    /// `job.context.program` if another program is loaded.
     ///
     /// If `job.max_app_provers > 1` and we're in real mode, dispatches a coordinator
     /// to one app worker and N-1 segment consumers to other app workers. All workers
